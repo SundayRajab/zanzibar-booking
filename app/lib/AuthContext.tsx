@@ -1,97 +1,111 @@
 "use client";
 
 import { createContext, useContext, useEffect, useState } from "react";
-import { User, Session } from "@supabase/supabase-js";
+import type { User, Session } from "@supabase/supabase-js";
 import { supabase } from "./supabase";
+
+type UserRole = 'admin' | 'provider' | 'user';
+type UserProfile = {
+  fullName: string;
+  phone: string;
+};
 
 type AuthContextType = {
   user: User | null;
   session: Session | null;
-  role: 'admin' | 'provider' | 'user' | null;
+  role: UserRole | null;
   permissions: string[];
+  profile: UserProfile | null;
   loading: boolean;
   signOut: () => Promise<void>;
   refreshUser: () => Promise<void>;
 };
 
-const AuthContext = createContext<AuthContextType>({ 
-  user: null, 
-  session: null, 
-  role: null, 
-  permissions: [], 
-  loading: true,
-  signOut: async () => {},
-  refreshUser: async () => {}
-});
+const AuthContext = createContext<AuthContextType | null>(null);
 
 export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
-  const [role, setRole] = useState<'admin' | 'provider' | 'user' | null>(null);
+  const [role, setRole] = useState<UserRole | null>(null);
   const [permissions, setPermissions] = useState<string[]>([]);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const fetchProfileData = async (userId: string) => {
-    // Fetch role
-    const { data: profile } = await supabase.from('profiles').select('role').eq('id', userId).single();
-    if (profile) setRole(profile.role);
-
-    // If provider, fetch permissions
-    if (profile?.role === 'provider') {
-      const { data: perms } = await supabase.from('provider_permissions').select('permission').eq('provider_id', userId);
-      if (perms) setPermissions(perms.map((p: any) => p.permission));
-    }
-  };
-
   const refreshUser = async () => {
-    const { data: { user: updatedUser } } = await supabase.auth.getUser();
-    setUser(updatedUser);
-    if (updatedUser) await fetchProfileData(updatedUser.id);
+    const { data: { session: updatedSession }, error } = await supabase.auth.getSession();
+    if (error) throw error;
+    setSession(updatedSession);
+    setUser(updatedSession?.user ?? null);
   };
 
   const signOut = async () => {
-    await supabase.auth.signOut();
-    window.location.href = '/'; // Force redirect to home
+    const { error } = await supabase.auth.signOut();
+    if (error) throw error;
+    window.location.assign('/');
   };
 
   useEffect(() => {
     let mounted = true;
+    let profileRequest = 0;
 
-    async function initializeAuth() {
-      // Get initial session safely
-      const { data: { session }, error } = await supabase.auth.getSession();
-      
+    const loadProfile = async (nextSession: Session | null) => {
+      const requestId = ++profileRequest;
       if (!mounted) return;
 
-      if (error || (session && isTokenExpired(session))) {
-        await supabase.auth.signOut();
-        setSession(null);
-        setUser(null);
+      setSession(nextSession);
+      setUser(nextSession?.user ?? null);
+      if (!nextSession?.user) {
         setRole(null);
         setPermissions([]);
-      } else if (session) {
-        setSession(session);
-        setUser(session.user);
-        await fetchProfileData(session.user.id);
+        setProfile(null);
+        setLoading(false);
+        return;
       }
-      setLoading(false);
-    }
 
-    initializeAuth();
+      setLoading(true);
+      const metadata = nextSession.user.user_metadata;
+      const { data: userProfile, error: profileError } = await supabase
+        .from('profiles')
+        .select('role, full_name')
+        .eq('id', nextSession.user.id)
+        .maybeSingle();
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
-      if (!mounted) return;
+      if (!mounted || requestId !== profileRequest) return;
+      if (profileError) {
+        console.error('Unable to load the signed-in user profile:', profileError);
+      }
 
-      setSession(session);
-      setUser(session?.user ?? null);
+      const nextRole = userProfile?.role === 'admin' || userProfile?.role === 'provider' || userProfile?.role === 'user'
+        ? userProfile.role
+        : null;
+      setRole(nextRole);
+      setProfile({
+        fullName: typeof userProfile?.full_name === 'string'
+          ? userProfile.full_name
+          : typeof metadata?.full_name === 'string' ? metadata.full_name : '',
+        phone: typeof metadata?.phone === 'string' ? metadata.phone : '',
+      });
 
-      if (session?.user) {
-        await fetchProfileData(session.user.id);
+      if (nextRole === 'provider') {
+        const { data: providerPermissions, error: permissionsError } = await supabase
+          .from('provider_permissions')
+          .select('permission')
+          .eq('provider_id', nextSession.user.id);
+        if (!mounted || requestId !== profileRequest) return;
+        if (permissionsError) {
+          console.error('Unable to load provider permissions:', permissionsError);
+        }
+        setPermissions((providerPermissions ?? [])
+          .map(({ permission }) => permission)
+          .filter((permission): permission is string => typeof permission === 'string'));
       } else {
-        setRole(null);
         setPermissions([]);
       }
       setLoading(false);
+    };
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      queueMicrotask(() => { void loadProfile(nextSession); });
     });
 
     return () => {
@@ -101,17 +115,14 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, session, role, permissions, loading, signOut, refreshUser }}>
+    <AuthContext.Provider value={{ user, session, role, permissions, profile, loading, signOut, refreshUser }}>
       {children}
     </AuthContext.Provider>
   );
 };
 
-// Check if the JWT access token is expired
-function isTokenExpired(session: Session): boolean {
-  if (!session.expires_at) return false;
-  // expires_at is in seconds since epoch
-  return Date.now() / 1000 > session.expires_at;
-}
-
-export const useAuth = () => useContext(AuthContext);
+export const useAuth = () => {
+  const context = useContext(AuthContext);
+  if (!context) throw new Error('useAuth must be used within AuthProvider');
+  return context;
+};

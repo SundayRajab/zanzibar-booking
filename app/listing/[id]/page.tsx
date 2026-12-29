@@ -1,9 +1,15 @@
+
 "use client"
 
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useParams, useRouter } from "next/navigation"
 import Link from "next/link"
+import { CalendarDays, MapPin, Star, Users, X, BedDouble, Check } from "lucide-react"
 import { supabase } from "../../lib/supabase"
+import { useAuth } from "../../lib/AuthContext"
+import ListingImage from "../../components/ListingImage"
+import WhatsAppLink from "../../components/WhatsAppLink"
+import CustomerContactFields from "../../components/booking/CustomerContactFields"
 
 type Listing = {
   id: string
@@ -11,11 +17,20 @@ type Listing = {
   category: string
   location: string
   price: number
-  images: string[]
+  currency?: string | null
+  images: string[] | null
   description?: string
-  details?: Record<string, any>
+  details?: Record<string, unknown>
   average_rating?: number
   reviews_count?: number
+}
+
+type RoomOption = {
+  name: string
+  price: number
+  currency: string
+  guests: number | null
+  rate_type: string | null
 }
 
 type Review = {
@@ -23,121 +38,293 @@ type Review = {
   rating: number
   comment: string
   created_at: string
-  profiles?: { full_name: string }
+  author_display_name?: string | null
 }
 
+const getRoomOptions = (
+  details: Record<string, unknown> | undefined,
+  listingCurrency: string
+): RoomOption[] => {
+  if (!Array.isArray(details?.room_options)) return []
+
+  return details.room_options.flatMap((item): RoomOption[] => {
+    if (!item || typeof item !== "object") return []
+
+    const option = item as Record<string, unknown>
+    const name = typeof option.name === "string" ? option.name.trim() : ""
+    const price = Number(option.price)
+    const currency =
+      typeof option.currency === "string" ? option.currency : listingCurrency
+
+    if (!name || !Number.isFinite(price) || price <= 0) return []
+
+    return [{
+      name,
+      price,
+      currency,
+      guests:
+        Number.isSafeInteger(Number(option.guests)) && Number(option.guests) > 0
+          ? Number(option.guests)
+          : null,
+      rate_type:
+        typeof option.rate_type === "string" ? option.rate_type : null,
+    }]
+  })
+}
+
+const formatCurrency = (amount: number, currency: string) =>
+  new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency,
+    maximumFractionDigits: 2,
+  }).format(amount)
+
 export default function ListingDetailPage() {
-  const { id } = useParams()
+  const params = useParams()
   const router = useRouter()
+  const rawId = params.id
+  const id = Array.isArray(rawId) ? rawId[0] : rawId
+
+  const { user, session, profile, loading: authLoading } = useAuth()
+
   const [listing, setListing] = useState<Listing | null>(null)
   const [loading, setLoading] = useState(true)
+  const [listingError, setListingError] = useState("")
+
   const [startDate, setStartDate] = useState("")
   const [endDate, setEndDate] = useState("")
-  const [bookingDetails, setBookingDetails] = useState<Record<string, any>>({})
-  
-  // Specific states for advanced pricing logic
-  const [tourDuration, setTourDuration] = useState("Full Day")
-  const [tourHours, setTourHours] = useState<number>(3)
-  const [mileagePackage, setMileagePackage] = useState("Limited (50 miles/day)")
+  const [bookingDetails, setBookingDetails] = useState<Record<string, unknown>>({})
+  const [galleryOpen, setGalleryOpen] = useState(false)
 
   const [customerName, setCustomerName] = useState("")
   const [customerEmail, setCustomerEmail] = useState("")
   const [customerPhone, setCustomerPhone] = useState("")
-  const [isSubmitted, setIsSubmitted] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [bookingError, setBookingError] = useState("")
+  const [prefilledUserId, setPrefilledUserId] = useState<string | null>(null)
+  const submissionStarted = useRef(false)
 
-  // Reviews state
   const [reviews, setReviews] = useState<Review[]>([])
+  const [reviewsLoading, setReviewsLoading] = useState(true)
+  const [reviewsLoadError, setReviewsLoadError] = useState("")
   const [reviewRating, setReviewRating] = useState(5)
   const [reviewComment, setReviewComment] = useState("")
   const [submittingReview, setSubmittingReview] = useState(false)
   const [reviewError, setReviewError] = useState("")
   const [reviewSuccess, setReviewSuccess] = useState(false)
 
-  useEffect(() => {
-    if (id) {
-      fetchListingDetails()
-      fetchReviews()
+  const fetchListingDetails = useCallback(async () => {
+    if (!id) return
+
+    setLoading(true)
+    setListingError("")
+
+    try {
+      const { data, error } = await supabase
+        .from("listings")
+        .select("*")
+        .eq("id", id)
+        .single()
+
+      if (error) {
+        console.error("Listing details could not be loaded:", error)
+        setListingError(
+          error.code === "PGRST116"
+            ? "The listing you are looking for does not exist or has been removed."
+            : "We couldn’t load this listing. Please try again."
+        )
+        setListing(null)
+      } else if (data) {
+        setListing(data as Listing)
+      }
+    } catch (error) {
+      console.error("Listing details request failed:", error)
+      setListingError("We couldn’t load this listing. Please try again.")
+    } finally {
+      setLoading(false)
     }
   }, [id])
 
-  const fetchReviews = async () => {
+  const fetchReviews = useCallback(async () => {
+    if (!id) return
+
+    setReviewsLoading(true)
+    setReviewsLoadError("")
+
     try {
-      const res = await fetch(`/api/reviews?listing_id=${id}`)
-      const data = await res.json()
-      if (Array.isArray(data)) setReviews(data)
-    } catch (e) {
-      console.error("Failed to fetch reviews:", e)
+      const response = await fetch(
+        `/api/reviews?listing_id=${encodeURIComponent(id)}`
+      )
+
+      const data: unknown = await response.json()
+
+      if (!response.ok) {
+        const message =
+          data &&
+          typeof data === "object" &&
+          "error" in data &&
+          typeof data.error === "string"
+            ? data.error
+            : "Reviews could not be loaded."
+
+        setReviewsLoadError(message)
+        return
+      }
+
+      if (Array.isArray(data)) {
+        setReviews(data as Review[])
+      } else {
+        setReviewsLoadError("Reviews could not be loaded.")
+      }
+    } catch (error) {
+      console.error("Failed to fetch reviews:", error)
+      setReviewsLoadError("Reviews could not be loaded. Please try again.")
+    } finally {
+      setReviewsLoading(false)
     }
-  }
+  }, [id])
+
+  useEffect(() => {
+    if (!id) return
+
+    void fetchListingDetails()
+    void fetchReviews()
+
+    const searchParams = new URLSearchParams(window.location.search)
+    const requestedCheckIn = searchParams.get("checkIn")
+    const requestedCheckOut = searchParams.get("checkOut")
+    const requestedGuests = Number(searchParams.get("guests"))
+    const requestedTickets = Number(searchParams.get("tickets"))
+    const requestedRoomType = searchParams.get("room_type")
+
+    if (requestedCheckIn) setStartDate(requestedCheckIn)
+    if (requestedCheckOut) setEndDate(requestedCheckOut)
+
+    if (Number.isSafeInteger(requestedGuests) && requestedGuests > 0) {
+      setBookingDetails((current) => ({
+        ...current,
+        guests: requestedGuests,
+      }))
+    }
+
+    if (Number.isSafeInteger(requestedTickets) && requestedTickets > 0) {
+      setBookingDetails((current) => ({
+        ...current,
+        tickets: requestedTickets,
+      }))
+    }
+
+    if (requestedRoomType) {
+      setBookingDetails((current) => ({
+        ...current,
+        room_type: requestedRoomType,
+      }))
+    }
+  }, [id, fetchListingDetails, fetchReviews])
+
+  useEffect(() => {
+    if (authLoading || !user || prefilledUserId === user.id) return
+
+    setCustomerName(
+      profile?.fullName ||
+      (typeof user.user_metadata?.full_name === "string"
+        ? user.user_metadata.full_name
+        : "")
+    )
+
+    setCustomerEmail(user.email || "")
+
+    setCustomerPhone(
+      profile?.phone ||
+      (typeof user.user_metadata?.phone === "string"
+        ? user.user_metadata.phone
+        : "")
+    )
+
+    setPrefilledUserId(user.id)
+  }, [authLoading, user, profile, prefilledUserId])
+
+  useEffect(() => {
+    if (!galleryOpen) return
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setGalleryOpen(false)
+    }
+
+    window.addEventListener("keydown", handleKeyDown)
+
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [galleryOpen])
 
   const handleSubmitReview = async () => {
+    if (submittingReview) return
+
     setSubmittingReview(true)
     setReviewError("")
     setReviewSuccess(false)
 
-    const { data: { session } } = await supabase.auth.getSession()
-    if (!session?.user) {
-      setReviewError("You must be signed in to leave a review.")
-      setSubmittingReview(false)
-      return
-    }
-
     try {
-      const res = await fetch('/api/reviews', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      const { data: { session: currentSession } } =
+        await supabase.auth.getSession()
+
+      if (!currentSession?.access_token) {
+        setReviewError("You must be signed in to leave a review.")
+        return
+      }
+
+      const response = await fetch("/api/reviews", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${currentSession.access_token}`,
+        },
         body: JSON.stringify({
-          user_id: session.user.id,
           listing_id: id,
           rating: reviewRating,
           comment: reviewComment,
         }),
       })
-      const result = await res.json()
-      if (!res.ok) {
-        setReviewError(result.error || 'Failed to submit review.')
-      } else {
-        setReviewSuccess(true)
-        setReviewComment("")
-        fetchReviews() // refresh the list
+
+      const result = await response.json()
+
+      if (!response.ok) {
+        setReviewError(result.error || "Failed to submit review.")
+        return
       }
-    } catch {
-      setReviewError('Network error. Please try again.')
-    }
-    setSubmittingReview(false)
-  }
 
-  const fetchListingDetails = async () => {
-    setLoading(true)
-    const { data, error } = await supabase
-      .from("listings")
-      .select("*")
-      .eq("id", id)
-      .single()
-
-    if (!error && data) {
-      setListing(data)
+      setReviewSuccess(true)
+      setReviewComment("")
+      await fetchReviews()
+    } catch (error) {
+      console.error("Review submission failed:", error)
+      setReviewError("Network error. Please try again.")
+    } finally {
+      setSubmittingReview(false)
     }
-    setLoading(false)
   }
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-zinc-50 dark:bg-[#0a0a0a] flex justify-center items-center">
-        <div className="w-10 h-10 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin"></div>
+      <div className="flex min-h-screen items-center justify-center bg-zinc-50 dark:bg-[#0a0a0a]">
+        <div className="h-10 w-10 animate-spin rounded-full border-4 border-blue-200 border-t-blue-600" />
       </div>
     )
   }
 
   if (!listing) {
     return (
-      <div className="min-h-screen bg-zinc-50 dark:bg-[#0a0a0a] flex flex-col justify-center items-center py-12 px-6">
-        <div className="text-center bg-white dark:bg-zinc-900/50 rounded-2xl p-16 border border-zinc-200 dark:border-zinc-800 max-w-lg w-full shadow-lg">
-          <h2 className="text-2xl font-semibold text-black dark:text-white mb-2">Listing Not Found</h2>
-          <p className="text-zinc-500 dark:text-zinc-400">The listing you are looking for does not exist or has been removed.</p>
-          <Link href="/" className="inline-block mt-6 px-6 py-2 bg-blue-600 text-white font-medium rounded-full hover:bg-blue-700 transition shadow-lg shadow-blue-500/30">
+      <div className="flex min-h-screen flex-col items-center justify-center bg-zinc-50 px-6 py-12 dark:bg-[#0a0a0a]">
+        <div className="w-full max-w-lg rounded-2xl border border-zinc-200 bg-white p-10 text-center shadow-lg dark:border-zinc-800 dark:bg-zinc-900">
+          <h2 className="mb-2 text-2xl font-semibold text-black dark:text-white">
+            Listing Unavailable
+          </h2>
+          <p role="alert" className="text-zinc-500 dark:text-zinc-400">
+            {listingError || "The listing could not be found."}
+          </p>
+          <Link
+            href="/"
+            className="mt-6 inline-block rounded-full bg-blue-600 px-6 py-2 font-medium text-white hover:bg-blue-700"
+          >
             Back to Home
           </Link>
         </div>
@@ -145,652 +332,1109 @@ export default function ListingDetailPage() {
     )
   }
 
-  const isTour = listing?.category?.toLowerCase().includes('tour')
-  const isCar = listing?.category?.toLowerCase().includes('car')
-  const isHotel = listing && (listing.category.toLowerCase().includes('hotel') || listing.category.toLowerCase().includes('apartment'))
+  const category = listing.category.toLowerCase()
+  const isTour = category.includes("tour")
+  const isCar = category.includes("car")
+  const isHotel = category.includes("hotel")
+  const isBungalow = category.includes("bungalow")
+  const isAccommodation = isHotel || isBungalow
+
+  const listingCurrency = listing.currency || "USD"
+  const roomOptions = getRoomOptions(listing.details, listingCurrency)
+
+  const roomTypes =
+    typeof listing.details?.room_types === "string"
+      ? listing.details.room_types
+          .split(",")
+          .map((roomType) => roomType.trim())
+          .filter(Boolean)
+      : []
+
+  const selectedRoomOption =
+    roomOptions.find(
+      (option) => option.name === bookingDetails.room_type
+    ) ?? roomOptions[0]
+
+  const currentPrice =
+    isAccommodation && selectedRoomOption
+      ? selectedRoomOption.price
+      : Number(listing.price)
+
+  const currentCurrency =
+    isAccommodation && selectedRoomOption
+      ? selectedRoomOption.currency
+      : listingCurrency
+
+  const formatPrice = (amount: number) =>
+    formatCurrency(amount, currentCurrency)
+
+  const configuredMaximumGuests = Number(listing.details?.max_guests)
+
+  const guestLimit =
+    selectedRoomOption?.guests ??
+    (
+      Number.isSafeInteger(configuredMaximumGuests) &&
+      configuredMaximumGuests > 0
+        ? configuredMaximumGuests
+        : undefined
+    )
 
   const calculateDays = () => {
     if (!startDate || (!endDate && !isTour)) return 1
-    const start = new Date(startDate)
-    const end = new Date(endDate || startDate)
-    const diffTime = Math.abs(end.getTime() - start.getTime())
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24))
-    return diffDays > 0 ? diffDays : 1
+
+    const start = new Date(`${startDate}T00:00:00`)
+    const end = new Date(`${endDate || startDate}T00:00:00`)
+    const difference = end.getTime() - start.getTime()
+    const days = Math.ceil(difference / (1000 * 60 * 60 * 24))
+
+    return days > 0 ? days : 0
   }
 
-  const getCurrentPrice = () => {
-    if (!listing) return 0;
-    let price = listing.price;
-    if (isHotel) {
-      const roomType = bookingDetails.room_type || 'Standard';
-      const rt = roomType.toLowerCase();
-      if (rt.includes('suite')) price = listing.price * 2.5;
-      else if (rt.includes('deluxe') || rt.includes('family')) price = listing.price * 2.0;
-      else if (rt.includes('double') || rt.includes('twin')) price = listing.price * 1.5;
-    } else if (isTour) {
-      if (tourDuration === 'Half Day') price = listing.price * 0.6;
-      else if (tourDuration === 'Hourly') price = listing.price * 0.15;
-    }
-    return price;
-  }
-
-  const currentPrice = getCurrentPrice();
+  const calculatedDays = calculateDays()
 
   const calculateTotalPrice = () => {
-    if (!listing) return 0;
-    const basePrice = currentPrice;
-    
     if (isTour) {
-      const tickets = bookingDetails.tickets || 1;
-      if (tourDuration === 'Hourly') {
-         return basePrice * tourHours * tickets;
-      }
-      return basePrice * tickets;
-    } else if (isCar) {
-      let days = calculateDays();
-      let total = 0;
-      
-      // Auto-apply logic for Cars (Weekly/Monthly discounts)
-      if (days >= 30) {
-        const months = Math.floor(days / 30);
-        const remainderDays = days % 30;
-        total = (basePrice * 20 * months) + (basePrice * remainderDays);
-      } else if (days >= 7) {
-        const weeks = Math.floor(days / 7);
-        const remainderDays = days % 7;
-        total = (basePrice * 5 * weeks) + (basePrice * remainderDays);
-      } else {
-        total = basePrice * days;
-      }
+      const tickets =
+        typeof bookingDetails.tickets === "number"
+          ? bookingDetails.tickets
+          : 1
 
-      if (bookingDetails.driver === 'Yes (+ $20/day)') {
-        total += 20 * days;
-      }
-      if (mileagePackage === 'Unlimited (+ $10/day)') {
-        total += 10 * days;
-      }
-      return total;
-    } else {
-      // Hotel / Apartment (Calculation is per night)
-      let days = calculateDays();
-      let total = basePrice * days;
-      return total;
+      return currentPrice * tickets
     }
+
+    return currentPrice * calculatedDays
   }
 
-  const totalPrice = calculateTotalPrice();
-  const calculatedDays = calculateDays();
+  const totalPrice = calculateTotalPrice()
+
+  const galleryImages =
+    listing.images
+      ?.filter(
+        (image) => typeof image === "string" && image.trim() !== ""
+      )
+      .slice(0, 5) || []
+
+  const hasPrice =
+    Number.isFinite(currentPrice) && currentPrice > 0
+
+  const publishedRating = Number(listing.average_rating)
+  const publishedReviewCount = Number(listing.reviews_count)
+
+  const hasPublishedRating =
+    Number.isFinite(publishedRating) &&
+    publishedRating > 0 &&
+    publishedRating <= 5 &&
+    Number.isSafeInteger(publishedReviewCount) &&
+    publishedReviewCount > 0
+
+  const handleSelectRoom = (roomName: string) => {
+    const room = roomOptions.find((option) => option.name === roomName)
+    if (!room) return
+
+    setBookingDetails((current) => ({
+      ...current,
+      room_type: room.name,
+      guests: Math.min(
+        typeof current.guests === "number" ? current.guests : 1,
+        room.guests ?? Number.MAX_SAFE_INTEGER
+      ),
+    }))
+
+    setBookingError("")
+  }
 
   const handleBookNow = async () => {
-    setBookingError("");
+    if (authLoading || submitting || submissionStarted.current) return
+
+    setBookingError("")
+
     if (!startDate || (!isTour && !endDate)) {
       setBookingError("Please select your dates first.")
       return
     }
-    if (!customerName || !customerEmail || !customerPhone) {
-      setBookingError("Please enter your contact details so we can coordinate your booking.")
+
+    if (!isTour && endDate <= startDate) {
+      setBookingError("Check-out date must be after check-in date.")
+      return
+    }
+
+    if (!customerName.trim() || !customerEmail.trim() || !customerPhone.trim()) {
+      setBookingError(
+        "Please enter your contact details so we can coordinate your booking."
+      )
+      return
+    }
+
+    if (isAccommodation && roomOptions.length > 0 && !selectedRoomOption) {
+      setBookingError("Please select an available room.")
+      return
+    }
+
+    const guests =
+      typeof bookingDetails.guests === "number"
+        ? bookingDetails.guests
+        : 1
+
+    if (isAccommodation && guestLimit && guests > guestLimit) {
+      setBookingError(`This room allows a maximum of ${guestLimit} guests.`)
       return
     }
 
     setSubmitting(true)
+    submissionStarted.current = true
 
-    const { data: { session } } = await supabase.auth.getSession();
-    const userId = session?.user?.id || null
+    const finalEndDate = isTour && !endDate ? startDate : endDate
 
-    const finalEndDate = isTour && !endDate ? startDate : endDate;
-
-    // Real-Time Availability Pre-Check via Frontend (Double Booking Prevention Validation)
-    // We must block BOTH 'confirmed' and 'pending_payment' bookings to prevent double-booking during checkout.
-    const { data: overlappingBookings } = await supabase
-      .from('bookings')
-      .select('id, status, created_at')
-      .eq('listing_id', listing.id)
-      .in('status', ['confirmed', 'pending_payment'])
-      .lte('start_date', finalEndDate)
-      .gte('end_date', startDate)
-
-    // Filter out expired pending_payment bookings (older than 10 minutes)
-    const validOverlaps = overlappingBookings?.filter(b => {
-      if (b.status === 'confirmed') return true;
-      const createdTime = new Date(b.created_at).getTime();
-      const tenMinutesAgo = Date.now() - 10 * 60 * 1000;
-      return createdTime > tenMinutesAgo; // if it's newer than 10 mins, it's a valid lock
-    });
-
-    if (validOverlaps && validOverlaps.length > 0) {
-      setSubmitting(false)
-      setBookingError("These dates are no longer available. Please select different dates.")
-      return
+    const requestBookingDetails = {
+      ...bookingDetails,
+      ...(isAccommodation && selectedRoomOption
+        ? { room_type: selectedRoomOption.name }
+        : {}),
     }
 
+    try {
+      const response = await fetch("/api/bookings", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(session?.access_token
+            ? { Authorization: `Bearer ${session.access_token}` }
+            : {}),
+        },
+        body: JSON.stringify({
+          listingId: listing.id,
+          customerName: customerName.trim(),
+          customerEmail: customerEmail.trim(),
+          customerPhone: customerPhone.trim(),
+          startDate,
+          endDate: finalEndDate,
+          bookingDetails: requestBookingDetails,
+        }),
+      })
 
-    // Extend booking details with new properties
-    const extendedBookingDetails = {
-      ...bookingDetails,
-      ...(isTour && { tourDuration, tourHours }),
-      ...(isCar && { mileagePackage }),
-    };
+      const result: unknown = await response.json()
 
-    // Optimistic UI: Generate ID and redirect instantly to eliminate waiting
-    const newBookingId = crypto.randomUUID();
+      if (
+        !response.ok ||
+        !result ||
+        typeof result !== "object" ||
+        !("bookingId" in result) ||
+        typeof result.bookingId !== "string"
+      ) {
+        const message =
+          result &&
+          typeof result === "object" &&
+          "error" in result &&
+          typeof result.error === "string"
+            ? result.error
+            : "Unable to create the booking. Please try again."
 
-    // Fire DB insert asynchronously (fire-and-forget from the client's perspective)
-    supabase
-      .from('bookings')
-      .insert([
-        {
-          id: newBookingId,
-          user_id: userId,
-          listing_id: listing.id,
-          customer_name: customerName,
-          customer_email: customerEmail,
-          customer_phone: customerPhone,
-          start_date: startDate,
-          end_date: finalEndDate,
-          status: 'pending_payment',
-          payment_status: 'unpaid',
-          booking_details: extendedBookingDetails,
-          total_price: totalPrice
-        }
-      ]).then(({ error }) => {
-        if (error) console.error("Async Booking Error:", error)
-      });
+        setBookingError(message)
+        return
+      }
 
-    // Instantly route to the checkout portal for payment
-    router.push(`/checkout/${newBookingId}`);
+      router.push(`/checkout/${result.bookingId}`)
+    } catch (error) {
+      console.error("Booking request failed:", error)
+      setBookingError("Unable to create the booking. Please try again.")
+    } finally {
+      setSubmitting(false)
+      submissionStarted.current = false
+    }
   }
 
-  if (isSubmitted) {
+  const bookingReturnUrl = () => {
+    const search = new URLSearchParams()
+
+    if (startDate) search.set("checkIn", startDate)
+    if (endDate) search.set("checkOut", endDate)
+
+    if (typeof bookingDetails.guests === "number") {
+      search.set("guests", String(bookingDetails.guests))
+    }
+
+    if (typeof bookingDetails.tickets === "number") {
+      search.set("tickets", String(bookingDetails.tickets))
+    }
+
+    if (selectedRoomOption) {
+      search.set("room_type", selectedRoomOption.name)
+    } else if (typeof bookingDetails.room_type === "string") {
+      search.set("room_type", bookingDetails.room_type)
+    }
+
+    return `/listing/${listing.id}${search.size ? `?${search.toString()}` : ""}`
+  }
+
+  const customerContactFields = (
+    <CustomerContactFields
+      user={user}
+      loading={authLoading}
+      name={customerName}
+      email={customerEmail}
+      phone={customerPhone}
+      signInHref={`/sign-in?redirect=${encodeURIComponent(bookingReturnUrl())}`}
+      signUpHref={`/sign-up?redirect=${encodeURIComponent(bookingReturnUrl())}`}
+      onNameChange={setCustomerName}
+      onEmailChange={setCustomerEmail}
+      onPhoneChange={setCustomerPhone}
+    />
+  )
+
+  const renderReviews = (modern = false) => (
+    <section className={modern ? "space-y-5" : "border-b border-zinc-200 pb-8"}>
+      <div>
+        <h2 className="text-2xl font-bold text-zinc-950 dark:text-white">
+          Guest reviews
+        </h2>
+
+        {hasPublishedRating && (
+          <p className="mt-2 flex items-center gap-1.5 text-sm text-zinc-700 dark:text-zinc-300">
+            <Star className="h-4 w-4 fill-amber-500 text-amber-500" />
+            <strong>{publishedRating.toFixed(1)}</strong>
+            <span>· {publishedReviewCount} reviews</span>
+          </p>
+        )}
+      </div>
+
+      {reviewsLoading ? (
+        <p className="text-sm text-zinc-600 dark:text-zinc-400">
+          Loading guest reviews…
+        </p>
+      ) : reviewsLoadError ? (
+        <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+          {reviewsLoadError}
+        </p>
+      ) : reviews.length > 0 ? (
+        <div className="grid gap-4 sm:grid-cols-2">
+          {reviews.map((review) => (
+            <article
+              key={review.id}
+              className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-sm font-semibold text-zinc-900 dark:text-white">
+                    {review.author_display_name || "Guest"}
+                  </p>
+                  <p className="mt-1 text-xs text-zinc-500">
+                    {new Date(review.created_at).toLocaleDateString("en", {
+                      month: "short",
+                      year: "numeric",
+                    })}
+                  </p>
+                </div>
+
+                <span className="flex items-center gap-1 text-sm font-semibold">
+                  <Star className="h-3.5 w-3.5 fill-amber-500 text-amber-500" />
+                  {review.rating}
+                </span>
+              </div>
+
+              {review.comment && (
+                <p className="mt-4 text-sm leading-6 text-zinc-700 dark:text-zinc-300">
+                  {review.comment}
+                </p>
+              )}
+            </article>
+          ))}
+        </div>
+      ) : (
+        <p className="text-sm text-zinc-600 dark:text-zinc-400">
+          No guest reviews have been published yet.
+        </p>
+      )}
+
+      <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-5 dark:border-zinc-800 dark:bg-zinc-900/50">
+        <h3 className="font-semibold text-zinc-950 dark:text-white">
+          Share your experience
+        </h3>
+        <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
+          Reviews are available to guests with a completed, paid booking.
+        </p>
+
+        {reviewSuccess ? (
+          <p role="status" className="mt-4 rounded-lg border border-green-200 bg-green-50 p-3 text-sm font-medium text-green-900">
+            Thank you. Your review has been submitted.
+          </p>
+        ) : (
+          <div className="mt-4 space-y-4">
+            {reviewError && (
+              <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+                {reviewError}
+              </p>
+            )}
+
+            <fieldset>
+              <legend className="mb-2 text-sm font-medium text-zinc-800 dark:text-zinc-200">
+                Your rating
+              </legend>
+
+              <div className="flex gap-1">
+                {[1, 2, 3, 4, 5].map((rating) => (
+                  <button
+                    key={rating}
+                    type="button"
+                    onClick={() => setReviewRating(rating)}
+                    aria-label={`Rate ${rating} out of 5`}
+                    aria-pressed={reviewRating === rating}
+                    className="rounded p-1 focus:outline-none focus:ring-2 focus:ring-blue-700"
+                  >
+                    <Star
+                      className={`h-6 w-6 ${
+                        rating <= reviewRating
+                          ? "fill-amber-500 text-amber-500"
+                          : "text-zinc-300"
+                      }`}
+                    />
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+
+            <label className="block text-sm font-medium text-zinc-800 dark:text-zinc-200">
+              Your experience
+              <textarea
+                value={reviewComment}
+                onChange={(event) => setReviewComment(event.target.value)}
+                placeholder="Tell future guests about your stay"
+                rows={3}
+                className="mt-2 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2.5 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+              />
+            </label>
+
+            <button
+              type="button"
+              onClick={handleSubmitReview}
+              disabled={submittingReview}
+              className="rounded-lg bg-blue-800 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-900 disabled:opacity-60"
+            >
+              {submittingReview ? "Submitting…" : "Submit review"}
+            </button>
+          </div>
+        )}
+      </div>
+    </section>
+  )
+
+  if (isAccommodation) {
+    const detailRows = Object.entries(listing.details || {})
+      .filter(([key, value]) =>
+        key !== "room_types" &&
+        key !== "room_options" &&
+        key !== "website_url" &&
+        (
+          typeof value === "string" ||
+          typeof value === "number" ||
+          typeof value === "boolean" ||
+          (
+            Array.isArray(value) &&
+            value.every(
+              (item) => typeof item === "string" || typeof item === "number"
+            )
+          )
+        )
+      )
+      .map(([key, value]) => ({
+        label: key.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase()),
+        value:
+          typeof value === "boolean"
+            ? value ? "Yes" : "No"
+            : Array.isArray(value)
+              ? value.join(", ")
+              : String(value),
+      }))
+
     return (
-      <div className="bg-zinc-50 dark:bg-[#0a0a0a] min-h-screen font-sans flex items-center justify-center p-6">
-        <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-3xl p-10 max-w-lg w-full text-center shadow-2xl">
-           <div className="w-20 h-20 bg-green-100 text-green-600 rounded-full flex items-center justify-center mx-auto mb-6">
-             <svg className="w-10 h-10" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
-             </svg>
-           </div>
-           <h2 className="text-3xl font-extrabold text-black dark:text-white mb-4">Request Received!</h2>
-           <p className="text-zinc-600 dark:text-zinc-400 text-lg mb-8 leading-relaxed">
-             We are coordinating directly with the provider to secure your dates. 
-             <br /><br />
-             <strong>What happens next?</strong><br />
-             Once availability is confirmed, we will reach out to you via <strong>WhatsApp</strong> or <strong>Email</strong> with a secure link to complete your payment (Full or Half deposit).
-           </p>
-           <button onClick={() => window.location.href = '/'} className="px-8 py-3 bg-black dark:bg-white text-white dark:text-black font-bold rounded-xl transition-transform active:scale-95 shadow-xl">
-             Browse More Experiences
-           </button>
+      <div className="min-h-screen bg-white pb-16 text-zinc-900">
+        <div className="mx-auto max-w-7xl px-5 pb-8 pt-7 sm:px-8 lg:px-10">
+          <Link
+            href={isHotel ? "/hotels" : "/bungalows"}
+            className="text-sm font-medium text-blue-800 underline underline-offset-4 hover:text-blue-950"
+          >
+            {isHotel ? "Back to hotels" : "Back to bungalows"}
+          </Link>
+
+          <header className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-blue-800">
+                {isHotel ? "Hotel in Zanzibar" : "Bungalow in Zanzibar"}
+              </p>
+
+              <h1 className="mt-2 text-3xl font-extrabold leading-tight tracking-tight text-zinc-950 sm:text-4xl">
+                {listing.title}
+              </h1>
+
+              <p className="mt-2 flex items-center gap-1.5 text-sm text-zinc-600 sm:text-base">
+                <MapPin className="h-4 w-4 shrink-0" />
+                {listing.location || "Location not provided"}
+              </p>
+            </div>
+
+            {hasPublishedRating && (
+              <div className="inline-flex items-center gap-2 self-start rounded-lg border border-zinc-200 px-3 py-2 text-sm sm:self-auto">
+                <Star className="h-4 w-4 fill-amber-500 text-amber-500" />
+                <span className="font-semibold">{publishedRating.toFixed(1)}</span>
+                <span className="text-zinc-600">
+                  ({publishedReviewCount} reviews)
+                </span>
+              </div>
+            )}
+          </header>
+
+          <section
+            aria-label={`${isHotel ? "Hotel" : "Bungalow"} photos`}
+            className="relative mt-6 overflow-hidden rounded-xl bg-zinc-100"
+          >
+            {galleryImages.length > 0 ? (
+              <div className="grid h-[300px] grid-cols-1 gap-2 md:h-[460px] md:grid-cols-4 md:grid-rows-2">
+                {galleryImages.map((image, index) => (
+                  <div
+                    key={`${image}-${index}`}
+                    className={
+                      index === 0
+                        ? "h-full md:col-span-2 md:row-span-2"
+                        : "hidden h-full md:block"
+                    }
+                  >
+                    <ListingImage
+                      images={[image]}
+                      title={`${listing.title} photo ${index + 1}`}
+                      className="h-full w-full"
+                    />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="flex h-[260px] items-center justify-center px-6 text-center text-sm text-zinc-600">
+                Photos have not been provided for this property.
+              </div>
+            )}
+
+            {galleryImages.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setGalleryOpen(true)}
+                className="absolute bottom-4 right-4 rounded-lg border border-zinc-300 bg-white px-4 py-2.5 text-sm font-semibold text-zinc-900 shadow-sm hover:bg-zinc-50"
+              >
+                View all {galleryImages.length} photos
+              </button>
+            )}
+          </section>
+
+          {galleryOpen && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={`${listing.title} photos`}
+              className="fixed inset-0 z-[60] overflow-y-auto bg-black/95 p-4 sm:p-8"
+              onClick={() => setGalleryOpen(false)}
+            >
+              <div
+                className="mx-auto max-w-6xl"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="mb-5 flex items-center justify-between text-white">
+                  <h2 className="text-lg font-semibold">
+                    {listing.title} · {galleryImages.length} photos
+                  </h2>
+
+                  <button
+                    type="button"
+                    onClick={() => setGalleryOpen(false)}
+                    aria-label="Close photos"
+                    className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/30 hover:bg-white/10"
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
+                </div>
+
+                <div className="grid gap-4 sm:grid-cols-2">
+                  {galleryImages.map((image, index) => (
+                    <div
+                      key={`${image}-${index}`}
+                      className="overflow-hidden rounded-lg bg-zinc-900"
+                    >
+                      <ListingImage
+                        images={[image]}
+                        title={`${listing.title} photo ${index + 1}`}
+                        className="aspect-[4/3] w-full"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-9 grid gap-10 lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-14">
+            <div className="min-w-0 space-y-10">
+              <section className="border-b border-zinc-200 pb-8">
+                <h2 className="text-2xl font-bold tracking-tight text-zinc-950">
+                  {isHotel ? "About this hotel" : "About this bungalow"}
+                </h2>
+
+                <p className="mt-4 whitespace-pre-line text-base leading-7 text-zinc-700">
+                  {listing.description || "A description has not been provided for this property."}
+                </p>
+              </section>
+
+              <section className="border-b border-zinc-200 pb-8">
+                <h2 className="text-2xl font-bold tracking-tight text-zinc-950">
+                  {isHotel ? "Rooms & accommodation" : "Choose your bungalow accommodation"}
+                </h2>
+
+                {roomOptions.length > 0 ? (
+                  <div className="mt-5 grid gap-4 sm:grid-cols-2">
+                    {roomOptions.map((room) => {
+                      const selected = selectedRoomOption?.name === room.name
+
+                      return (
+                        <button
+                          key={room.name}
+                          type="button"
+                          onClick={() => handleSelectRoom(room.name)}
+                          aria-pressed={selected}
+                          className={`rounded-xl border p-5 text-left transition ${
+                            selected
+                              ? "border-blue-700 bg-blue-50 ring-1 ring-blue-700"
+                              : "border-zinc-200 bg-white hover:border-zinc-400"
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-start gap-2">
+                              <BedDouble className="mt-0.5 h-5 w-5 shrink-0 text-blue-800" />
+                              <span className="font-semibold leading-6 text-zinc-900">
+                                {room.name}
+                              </span>
+                            </div>
+
+                            {selected && (
+                              <Check className="h-5 w-5 shrink-0 text-blue-700" />
+                            )}
+                          </div>
+
+                          <p className="mt-4 text-xl font-bold text-zinc-950">
+                            {formatCurrency(room.price, room.currency)}
+                          </p>
+
+                          <p className="mt-1 text-xs text-zinc-500">
+                            Per night
+                          </p>
+
+                          {room.rate_type && (
+                            <p className="mt-3 text-sm text-zinc-700">
+                              {room.rate_type}
+                            </p>
+                          )}
+
+                          {room.guests && (
+                            <p className="mt-2 flex items-center gap-1.5 text-xs text-zinc-500">
+                              <Users className="h-3.5 w-3.5" />
+                              Up to {room.guests} guests
+                            </p>
+                          )}
+
+                          <span className="mt-4 block text-xs font-semibold text-blue-800">
+                            {selected ? "Selected accommodation" : "Select this accommodation"}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                ) : roomTypes.length > 0 ? (
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {roomTypes.map((roomType) => (
+                      <span
+                        key={roomType}
+                        className="rounded-lg border border-zinc-300 px-3 py-2 text-sm text-zinc-800"
+                      >
+                        {roomType}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="mt-4 text-sm leading-6 text-zinc-600">
+                    Room information has not been provided for this property.
+                  </p>
+                )}
+              </section>
+
+              <section className="border-b border-zinc-200 pb-8">
+                <h2 className="text-2xl font-bold tracking-tight text-zinc-950">
+                  Property information
+                </h2>
+
+                {detailRows.length > 0 ? (
+                  <dl className="mt-5 grid gap-x-8 gap-y-5 sm:grid-cols-2">
+                    {detailRows.map((detail) => (
+                      <div key={detail.label} className="border-b border-zinc-100 pb-4">
+                        <dt className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+                          {detail.label}
+                        </dt>
+                        <dd className="mt-1 text-sm leading-6 text-zinc-800">
+                          {detail.value}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                ) : (
+                  <p className="mt-4 text-sm leading-6 text-zinc-600">
+                    Additional property information has not been published.
+                  </p>
+                )}
+              </section>
+
+              {renderReviews()}
+            </div>
+
+            <aside className="lg:sticky lg:top-28 lg:self-start">
+              <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm sm:p-6">
+                <div className="border-b border-zinc-200 pb-5">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+                    {selectedRoomOption ? "Selected room rate" : "Published rate"}
+                  </p>
+
+                  <p className="mt-1">
+                    {hasPrice ? (
+                      <>
+                        <span className="text-2xl font-semibold text-zinc-950">
+                          {formatPrice(currentPrice)}
+                        </span>
+                        <span className="ml-1 text-sm text-zinc-600">/ night</span>
+                      </>
+                    ) : (
+                      <span className="text-base font-semibold text-zinc-800">
+                        Rate not listed
+                      </span>
+                    )}
+                  </p>
+
+                  {selectedRoomOption && (
+                    <p className="mt-2 text-xs text-zinc-600">
+                      {selectedRoomOption.name}
+                    </p>
+                  )}
+                </div>
+
+                <div className="mt-5 overflow-hidden rounded-lg border border-zinc-300">
+                  <div className="grid grid-cols-2">
+                    <label className="border-b border-r border-zinc-300 p-3">
+                      <span className="mb-1 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-zinc-600">
+                        <CalendarDays className="h-3.5 w-3.5" />
+                        Check-in
+                      </span>
+
+                      <input
+                        type="date"
+                        value={startDate}
+                        onChange={(event) => setStartDate(event.target.value)}
+                        min={new Date().toISOString().slice(0, 10)}
+                        className="w-full min-w-0 bg-transparent text-sm text-zinc-800 focus:outline-none"
+                      />
+                    </label>
+
+                    <label className="border-b border-zinc-300 p-3">
+                      <span className="mb-1 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-zinc-600">
+                        <CalendarDays className="h-3.5 w-3.5" />
+                        Check-out
+                      </span>
+
+                      <input
+                        type="date"
+                        value={endDate}
+                        onChange={(event) => setEndDate(event.target.value)}
+                        min={startDate || new Date().toISOString().slice(0, 10)}
+                        className="w-full min-w-0 bg-transparent text-sm text-zinc-800 focus:outline-none"
+                      />
+                    </label>
+
+                    <label className="col-span-2 p-3">
+                      <span className="mb-1 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-zinc-600">
+                        <Users className="h-3.5 w-3.5" />
+                        Guests
+                      </span>
+
+                      <input
+                        type="number"
+                        min="1"
+                        max={guestLimit}
+                        value={
+                          typeof bookingDetails.guests === "number"
+                            ? bookingDetails.guests
+                            : 1
+                        }
+                        onChange={(event) =>
+                          setBookingDetails((current) => ({
+                            ...current,
+                            guests: Math.max(1, Number(event.target.value) || 1),
+                          }))
+                        }
+                        className="w-full bg-transparent text-sm text-zinc-800 focus:outline-none"
+                      />
+                      {guestLimit && (
+                        <span className="mt-1 block text-xs text-zinc-500">
+                          Maximum {guestLimit} guests for this room
+                        </span>
+                      )}
+                    </label>
+
+                    {roomOptions.length > 0 ? (
+                      <label className="col-span-2 border-t border-zinc-300 p-3">
+                        <span className="mb-1 block text-[11px] font-bold uppercase tracking-wide text-zinc-600">
+                          Select room
+                        </span>
+
+                        <select
+                          value={selectedRoomOption?.name ?? ""}
+                          onChange={(event) => handleSelectRoom(event.target.value)}
+                          className="w-full bg-transparent text-sm text-zinc-800 focus:outline-none"
+                        >
+                          {roomOptions.map((room) => (
+                            <option key={room.name} value={room.name}>
+                              {room.name} — {formatCurrency(room.price, room.currency)}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : roomTypes.length > 0 ? (
+                      <label className="col-span-2 border-t border-zinc-300 p-3">
+                        <span className="mb-1 block text-[11px] font-bold uppercase tracking-wide text-zinc-600">
+                          Published room type
+                        </span>
+
+                        <select
+                          value={
+                            typeof bookingDetails.room_type === "string"
+                              ? bookingDetails.room_type
+                              : ""
+                          }
+                          onChange={(event) =>
+                            setBookingDetails((current) => ({
+                              ...current,
+                              room_type: event.target.value,
+                            }))
+                          }
+                          className="w-full bg-transparent text-sm text-zinc-800 focus:outline-none"
+                        >
+                          <option value="" disabled>Select room type</option>
+                          {roomTypes.map((roomType) => (
+                            <option key={roomType} value={roomType}>
+                              {roomType}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
+                  </div>
+                </div>
+
+                {bookingError && (
+                  <p role="alert" className="mt-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+                    {bookingError}
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleBookNow}
+                  disabled={submitting || authLoading || !hasPrice}
+                  className="mt-4 w-full rounded-lg bg-blue-800 px-4 py-3.5 text-sm font-semibold text-white transition hover:bg-blue-900 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {submitting ? "Sending request…" : "Check availability"}
+                </button>
+
+                <p className="mt-3 text-center text-xs leading-5 text-zinc-600">
+                  Availability is checked when you send your booking request.
+                </p>
+
+                {hasPrice && totalPrice > 0 && startDate && endDate && calculatedDays > 0 && (
+                  <div className="mt-5 border-t border-zinc-200 pt-4">
+                    <div className="flex justify-between gap-3 text-sm text-zinc-700">
+                      <span>
+                        {formatPrice(currentPrice)} × {calculatedDays} nights
+                      </span>
+                      <span>{formatPrice(totalPrice)}</span>
+                    </div>
+
+                    <div className="mt-3 flex justify-between border-t border-zinc-200 pt-3 font-semibold text-zinc-950">
+                      <span>Listed total</span>
+                      <span>{formatPrice(totalPrice)}</span>
+                    </div>
+
+                    <p className="mt-2 text-xs leading-5 text-zinc-500">
+                      The booking service verifies the current listing rate before checkout.
+                    </p>
+                  </div>
+                )}
+
+                <div className="mt-5 border-t border-zinc-200 pt-5">
+                  <h3 className="text-sm font-semibold text-zinc-900">
+                    Guest information
+                  </h3>
+                  {customerContactFields}
+                </div>
+              </div>
+
+              <div className="mt-4 rounded-xl border border-zinc-200 bg-zinc-50 p-5">
+                <h3 className="text-sm font-semibold text-zinc-900">
+                  Questions about this {isHotel ? "hotel" : "bungalow"}?
+                </h3>
+                <p className="mt-1.5 text-sm leading-6 text-zinc-600">
+                  Contact the team before sending your booking request.
+                </p>
+
+                <WhatsAppLink
+                  message={`Hello, I have a question about ${listing.title} in ${listing.location}.`}
+                  className="mt-4 inline-flex w-full items-center justify-center rounded-lg border border-green-700 px-4 py-2.5 text-sm font-semibold text-green-900 hover:bg-green-50"
+                >
+                  Message us on WhatsApp
+                </WhatsAppLink>
+              </div>
+            </aside>
+          </div>
         </div>
       </div>
     )
   }
 
+  // Tours and car rentals use the general listing layout.
+  const detailEntries = Object.entries(listing.details || {}).filter(
+    ([, value]) =>
+      typeof value === "string" ||
+      typeof value === "number" ||
+      typeof value === "boolean" ||
+      (Array.isArray(value) && value.every((item) => typeof item === "string" || typeof item === "number"))
+  )
+
   return (
-    <div className="bg-zinc-50 dark:bg-[#0a0a0a] min-h-screen font-sans pb-24">
-      {/* Hero Header Section */}
-      <div className="max-w-7xl mx-auto px-6 py-8 lg:px-24">
-        <h1 className="text-3xl md:text-5xl font-extrabold text-black dark:text-white tracking-tight mb-4">
+    <div className="min-h-screen bg-zinc-50 pb-24 font-sans dark:bg-[#0a0a0a]">
+      <div className="mx-auto max-w-7xl px-6 py-8 lg:px-24">
+        <Link
+          href={isTour ? "/tours" : "/car-rentals"}
+          className="text-sm font-medium text-blue-700 underline"
+        >
+          {isTour ? "Back to tours" : "Back to car rentals"}
+        </Link>
+
+        <h1 className="mb-4 mt-5 text-3xl font-extrabold tracking-tight text-black dark:text-white md:text-5xl">
           {listing.title}
         </h1>
-        <div className="flex items-center gap-4 text-zinc-600 dark:text-zinc-300 font-medium md:text-lg mb-6">
+
+        <div className="mb-6 flex flex-wrap items-center gap-4 font-medium text-zinc-600 dark:text-zinc-300">
           <span className="flex items-center gap-1">
-            <svg className="w-5 h-5 text-yellow-500" fill="currentColor" viewBox="0 0 20 20">
-              <path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
-            </svg>
-            {listing.average_rating || 'New'} ({listing.reviews_count || 0} reviews)
+            <Star className="h-4 w-4 fill-amber-500 text-amber-500" />
+            {listing.average_rating && listing.average_rating > 0
+              ? `${listing.average_rating} (${listing.reviews_count || 0} reviews)`
+              : "No reviews yet"}
           </span>
-          <span className="underline decoration-zinc-400">{listing.location}</span>
-          <span className="px-3 py-1 bg-zinc-200 dark:bg-zinc-800 rounded-full text-xs font-bold uppercase tracking-widest text-zinc-700 dark:text-zinc-300">
+
+          <span className="flex items-center gap-1">
+            <MapPin className="h-4 w-4" />
+            {listing.location}
+          </span>
+
+          <span className="rounded-full bg-zinc-200 px-3 py-1 text-xs font-bold uppercase tracking-widest text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
             {listing.category}
           </span>
         </div>
 
-        {/* Image Grid Airbnb Style */}
-        <div className="grid grid-cols-1 md:grid-cols-4 grid-rows-2 gap-2 h-[50vh] md:h-[60vh] rounded-3xl overflow-hidden">
-          <div className="md:col-span-2 md:row-span-2 h-full">
-            <img
-              src={listing.images && listing.images[0] ? listing.images[0] : `https://images.unsplash.com/photo-1590523277543-a94d2e4eb00b?auto=format&fit=crop&w=1920&q=80&sig=${listing.id}1`}
-              alt={listing.title}
-              className="w-full h-full object-cover hover:opacity-90 transition-opacity cursor-pointer"
-            />
-          </div>
-          <div className="hidden md:block col-span-1 row-span-1 h-full">
-            <img
-              src={listing.images && listing.images[1] ? listing.images[1] : `https://images.unsplash.com/photo-1590523277543-a94d2e4eb00b?auto=format&fit=crop&w=800&q=80&sig=${listing.id}2`}
-              alt={listing.title}
-              className="w-full h-full object-cover hover:opacity-90 transition-opacity cursor-pointer"
-            />
-          </div>
-          <div className="hidden md:block col-span-1 row-span-1 h-full">
-            <img
-              src={listing.images && listing.images[2] ? listing.images[2] : `https://images.unsplash.com/photo-1590523277543-a94d2e4eb00b?auto=format&fit=crop&w=800&q=80&sig=${listing.id}3`}
-              alt={listing.title}
-              className="w-full h-full object-cover hover:opacity-90 transition-opacity cursor-pointer"
-            />
-          </div>
-          <div className="hidden md:block col-span-1 row-span-1 h-full">
-            <img
-              src={listing.images && listing.images[3] ? listing.images[3] : `https://images.unsplash.com/photo-1590523277543-a94d2e4eb00b?auto=format&fit=crop&w=800&q=80&sig=${listing.id}4`}
-              alt={listing.title}
-              className="w-full h-full object-cover hover:opacity-90 transition-opacity cursor-pointer"
-            />
-          </div>
-          <div className="hidden md:block col-span-1 row-span-1 h-full">
-            <img
-              src={listing.images && listing.images[4] ? listing.images[4] : `https://images.unsplash.com/photo-1590523277543-a94d2e4eb00b?auto=format&fit=crop&w=800&q=80&sig=${listing.id}5`}
-              alt={listing.title}
-              className="w-full h-full object-cover hover:opacity-90 transition-opacity cursor-pointer"
-            />
-          </div>
+        <div className="grid h-[50vh] grid-cols-1 grid-rows-2 gap-2 overflow-hidden rounded-3xl md:h-[60vh] md:grid-cols-4">
+          {galleryImages.length === 0 ? (
+            <div className="col-span-full row-span-full flex items-center justify-center bg-zinc-100 text-sm text-zinc-600 dark:bg-zinc-900">
+              Listing photos have not been provided.
+            </div>
+          ) : (
+            galleryImages.map((image, index) => (
+              <div
+                key={`${image}-${index}`}
+                className={
+                  index === 0
+                    ? "h-full md:col-span-2 md:row-span-2"
+                    : "hidden h-full md:block"
+                }
+              >
+                <ListingImage
+                  images={[image]}
+                  title={`${listing.title} photo ${index + 1}`}
+                  className="h-full w-full"
+                />
+              </div>
+            ))
+          )}
         </div>
       </div>
 
-      {/* Content Section */}
-      <div className="max-w-7xl mx-auto px-6 py-8 lg:px-24">
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-16">
-          
-          {/* Left Column (Details) */}
-          <div className="lg:col-span-2 space-y-12">
-            <section className="pb-8 border-b border-zinc-200 dark:border-zinc-800">
-              <h2 className="text-2xl font-bold text-black dark:text-white mb-4">
-                {isCar ? 'Premium Vehicle Detail' : isTour ? 'Curated Experience' : `Hosted in ${listing.location}`}
-              </h2>
-              <p className="text-zinc-600 dark:text-zinc-400 text-lg leading-relaxed">
-                {listing.description || (isCar 
-                  ? `Drive around Zanzibar in comfort with this reliable ${listing.category}. Whether you are exploring the beautiful beaches or navigating the town, it provides everything you need for a smooth and enjoyable journey.`
-                  : isTour 
-                  ? `Discover the beauty of Zanzibar with this exclusive ${listing.category}. This experience is perfectly curated to offer you unforgettable memories, breathtaking views, and local insights.`
-                  : `Experience the ultimate ${listing.category} with this premium offering in ${listing.location}. Elegantly designed and perfectly situated, it offers everything you need for an unforgettable stay in Zanzibar.`)}
-              </p>
-            </section>
+      <div className="mx-auto grid max-w-7xl grid-cols-1 gap-10 px-6 py-8 lg:grid-cols-3 lg:px-24">
+        <div className="space-y-10 lg:col-span-2">
+          <section className="border-b border-zinc-200 pb-8 dark:border-zinc-800">
+            <h2 className="mb-4 text-2xl font-bold text-black dark:text-white">
+              {isCar ? "Vehicle details" : "About this experience"}
+            </h2>
 
-            {listing.details && Object.keys(listing.details).length > 0 && (
-              <section className="pb-8 border-b border-zinc-200 dark:border-zinc-800">
-                <h3 className="text-xl font-bold text-black dark:text-white mb-6">Specific Details</h3>
-                <div className="grid grid-cols-2 md:grid-cols-3 gap-y-6 gap-x-8">
-                  {Object.entries(listing.details).map(([key, value]) => (
-                    <div key={key}>
-                      <p className="text-sm text-zinc-500 font-semibold uppercase tracking-wider mb-1">{key.replace(/_/g, ' ')}</p>
-                      <p className="text-black dark:text-white font-medium text-lg">{String(value)}</p>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            )}
+            <p className="text-lg leading-relaxed text-zinc-600 dark:text-zinc-400">
+              {listing.description || "A description has not been provided for this listing."}
+            </p>
+          </section>
 
-            <section className="pb-8 border-b border-zinc-200 dark:border-zinc-800">
-              <h2 className="text-2xl font-bold text-black dark:text-white mb-6">
-                {isCar ? 'Vehicle Features' : isTour ? 'Tour Highlights' : 'What this place offers'}
-              </h2>
-              <div className="grid grid-cols-2 gap-y-4 gap-x-4">
-                {(isCar 
-                  ? ['Automatic Transmission', 'Air Conditioning', 'Leather Seats', 'Comprehensive Insurance', 'Bluetooth Audio', '24/7 Roadside Assistance']
-                  : isTour
-                  ? ['Expert Guide', 'Roundtrip Transfer', 'Refreshments Included', 'All Entrance Fees', 'Safety Equipment', 'Professional Photos']
-                  : ['High-Speed WiFi', 'Air Conditioning', 'Free Parking on premises', 'Ocean View', 'Breakfast Included', 'Dedicated Workspace']
-                ).map((amenity, i) => (
-                  <div key={i} className="flex items-center gap-4 text-zinc-700 dark:text-zinc-300">
-                    <svg className="w-6 h-6 text-zinc-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M5 13l4 4L19 7" />
-                    </svg>
-                    <span className="text-lg">{amenity}</span>
+          {detailEntries.length > 0 && (
+            <section className="border-b border-zinc-200 pb-8 dark:border-zinc-800">
+              <h3 className="mb-6 text-xl font-bold text-black dark:text-white">
+                Specific details
+              </h3>
+
+              <div className="grid grid-cols-2 gap-x-8 gap-y-6 md:grid-cols-3">
+                {detailEntries.map(([key, value]) => (
+                  <div key={key}>
+                    <p className="mb-1 text-sm font-semibold uppercase tracking-wider text-zinc-500">
+                      {key.replace(/_/g, " ")}
+                    </p>
+                    <p className="text-lg font-medium text-black dark:text-white">
+                      {Array.isArray(value) ? value.join(", ") : String(value)}
+                    </p>
                   </div>
                 ))}
               </div>
             </section>
+          )}
 
-            {/* Reviews Section */}
-            <section className="pb-8">
-              <div className="flex items-center justify-between mb-6">
-                <h2 className="text-2xl font-bold text-black dark:text-white flex items-center gap-2">
-                  <svg className="w-6 h-6 text-yellow-500" fill="currentColor" viewBox="0 0 20 20"><path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z"/></svg>
-                  {listing.average_rating ? `${listing.average_rating} · ` : ''}{reviews.length} Review{reviews.length !== 1 ? 's' : ''}
-                </h2>
+          {renderReviews(true)}
+        </div>
+
+        <div className="lg:col-span-1">
+          <div className="sticky top-24">
+            <div className="mb-8 rounded-3xl border border-zinc-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="mb-6 flex items-baseline gap-1">
+                <span className="text-3xl font-extrabold text-black dark:text-white">
+                  {formatPrice(currentPrice)}
+                </span>
+                <span className="text-zinc-500 dark:text-zinc-400">
+                  / {isCar ? "day" : "person"}
+                </span>
               </div>
 
-              {/* Review Cards */}
-              {reviews.length > 0 ? (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-10">
-                  {reviews.map((r) => (
-                    <div key={r.id} className="bg-white dark:bg-zinc-900/50 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5">
-                      <div className="flex items-center justify-between mb-3">
-                        <div className="flex items-center gap-3">
-                          <div className="w-10 h-10 rounded-full bg-gradient-to-br from-blue-500 to-cyan-400 flex items-center justify-center text-white font-bold text-sm">
-                            {(r.profiles?.full_name || 'A').charAt(0).toUpperCase()}
-                          </div>
-                          <div>
-                            <p className="font-semibold text-black dark:text-white text-sm">{r.profiles?.full_name || 'Anonymous'}</p>
-                            <p className="text-xs text-zinc-400">{new Date(r.created_at).toLocaleDateString('en-US', { month: 'short', year: 'numeric' })}</p>
-                          </div>
-                        </div>
-                        <div className="flex gap-0.5">
-                          {[1,2,3,4,5].map((s) => (
-                            <svg key={s} className={`w-4 h-4 ${s <= r.rating ? 'text-yellow-500' : 'text-zinc-200 dark:text-zinc-700'}`} fill="currentColor" viewBox="0 0 20 20"><path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z"/></svg>
-                          ))}
-                        </div>
-                      </div>
-                      {r.comment && (
-                        <p className="text-zinc-600 dark:text-zinc-400 text-sm leading-relaxed">{r.comment}</p>
-                      )}
-                    </div>
-                  ))}
+              <div className="mb-4 overflow-hidden rounded-xl border border-zinc-300 dark:border-zinc-700">
+                <div className="flex border-b border-zinc-300 dark:border-zinc-700">
+                  <label className="w-1/2 border-r border-zinc-300 p-3 dark:border-zinc-700">
+                    <span className="mb-1 block text-xs font-bold uppercase text-zinc-900 dark:text-white">
+                      {isCar ? "Pick-up" : "Date"}
+                    </span>
+                    <input
+                      type="date"
+                      value={startDate}
+                      onChange={(event) => setStartDate(event.target.value)}
+                      min={new Date().toISOString().slice(0, 10)}
+                      className="w-full bg-transparent text-sm text-zinc-700 dark:text-zinc-300"
+                    />
+                  </label>
+
+                  {!isTour && (
+                    <label className="w-1/2 p-3">
+                      <span className="mb-1 block text-xs font-bold uppercase text-zinc-900 dark:text-white">
+                        Drop-off
+                      </span>
+                      <input
+                        type="date"
+                        value={endDate}
+                        onChange={(event) => setEndDate(event.target.value)}
+                        min={startDate || new Date().toISOString().slice(0, 10)}
+                        className="w-full bg-transparent text-sm text-zinc-700 dark:text-zinc-300"
+                      />
+                    </label>
+                  )}
                 </div>
-              ) : (
-                <p className="text-zinc-500 italic text-sm mb-10">No reviews yet. Be the first to share your experience!</p>
+
+                <div className="p-3">
+                  {isTour && (
+                    <label className="block">
+                      <span className="mb-1 block text-xs font-bold uppercase text-zinc-900 dark:text-white">
+                        Tickets / People
+                      </span>
+                      <input
+                        type="number"
+                        min="1"
+                        max={guestLimit}
+                        value={
+                          typeof bookingDetails.tickets === "number"
+                            ? bookingDetails.tickets
+                            : 1
+                        }
+                        onChange={(event) =>
+                          setBookingDetails((current) => ({
+                            ...current,
+                            tickets: Math.max(1, Number(event.target.value) || 1),
+                          }))
+                        }
+                        className="w-full bg-transparent text-sm text-zinc-700 dark:text-zinc-300"
+                      />
+                    </label>
+                  )}
+                </div>
+              </div>
+
+              {bookingError && (
+                <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+                  {bookingError}
+                </p>
               )}
 
-              {/* Write a Review */}
-              <div className="bg-zinc-50 dark:bg-zinc-900/50 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6">
-                <h3 className="text-lg font-bold text-black dark:text-white mb-4">Leave a Review</h3>
-                
-                {reviewSuccess ? (
-                  <div className="p-4 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800/50 rounded-xl text-green-700 dark:text-green-400 text-sm font-semibold">
-                    ✓ Thank you! Your review has been published.
+              <button
+                type="button"
+                onClick={handleBookNow}
+                disabled={submitting || authLoading || !hasPrice}
+                className="flex w-full items-center justify-center rounded-xl bg-blue-800 py-4 text-lg font-bold text-white hover:bg-blue-900 disabled:opacity-50"
+              >
+                {submitting ? "Requesting..." : "Reserve"}
+              </button>
+
+              {totalPrice > 0 && startDate && (isTour || endDate) && (
+                <div className="mt-6 space-y-4 border-t border-zinc-200 pt-6 dark:border-zinc-800">
+                  <div className="flex justify-between text-sm text-zinc-700 dark:text-zinc-300">
+                    <span>
+                      {formatPrice(currentPrice)} × {
+                        isTour
+                          ? typeof bookingDetails.tickets === "number"
+                            ? bookingDetails.tickets
+                            : 1
+                          : calculatedDays
+                      } {isTour ? "tickets" : "days"}
+                    </span>
+
+                    <span>{formatPrice(totalPrice)}</span>
                   </div>
-                ) : (
-                  <div className="space-y-4">
-                    {reviewError && (
-                      <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800/50 rounded-xl text-red-700 dark:text-red-400 text-sm">
-                        {reviewError}
-                      </div>
-                    )}
-                    <div>
-                      <label className="block text-sm font-medium text-zinc-700 dark:text-zinc-300 mb-2">Rating</label>
-                      <div className="flex gap-1">
-                        {[1,2,3,4,5].map((s) => (
-                          <button
-                            key={s}
-                            type="button"
-                            onClick={() => setReviewRating(s)}
-                            className="focus:outline-none transition-transform hover:scale-110"
-                          >
-                            <svg className={`w-8 h-8 ${s <= reviewRating ? 'text-yellow-500' : 'text-zinc-300 dark:text-zinc-700'} transition-colors`} fill="currentColor" viewBox="0 0 20 20"><path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z"/></svg>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-zinc-700 dark:text-zinc-300 mb-2">Your Experience</label>
-                      <textarea
-                        value={reviewComment}
-                        onChange={(e) => setReviewComment(e.target.value)}
-                        placeholder="Tell future guests about your stay..."
-                        rows={3}
-                        className="w-full px-4 py-3 rounded-xl bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all dark:text-white resize-none"
-                      />
-                    </div>
-                    <button
-                      onClick={handleSubmitReview}
-                      disabled={submittingReview}
-                      className="px-6 py-3 bg-gradient-to-r from-blue-600 to-cyan-500 hover:from-blue-700 hover:to-cyan-600 text-white font-bold rounded-xl shadow-lg shadow-blue-500/25 transition-all active:scale-95 disabled:opacity-50 text-sm"
-                    >
-                      {submittingReview ? 'Submitting...' : 'Submit Review'}
-                    </button>
+
+                  <div className="flex justify-between border-t border-zinc-200 pt-4 text-lg font-extrabold text-black dark:border-zinc-800 dark:text-white">
+                    <span>Total</span>
+                    <span>{formatPrice(totalPrice)}</span>
                   </div>
-                )}
+                </div>
+              )}
+
+              <div className="mt-8 border-t border-zinc-200 pt-6 dark:border-zinc-800">
+                <h3 className="mb-3 text-sm font-bold uppercase tracking-wider text-black dark:text-white">
+                  Customer information
+                </h3>
+                {customerContactFields}
               </div>
-            </section>
-          </div>
+            </div>
 
-          {/* Right Column (Sticky Booking Widget) */}
-          <div className="lg:col-span-1">
-            <div className="sticky top-24">
-              <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-3xl p-6 shadow-2xl shadow-zinc-200/50 dark:shadow-black/50 mb-8">
-                
-                {/* Price Header */}
-                <div className="flex items-baseline gap-1 mb-6">
-                  <span className="text-3xl font-extrabold text-black dark:text-white">${currentPrice}</span>
-                  <span className="text-zinc-500 dark:text-zinc-400">
-                    / {isCar ? 'day' : isTour ? 'person' : 'night'}
-                  </span>
-                </div>
-                
-                <div className="border border-zinc-300 dark:border-zinc-700 rounded-xl overflow-hidden mb-4">
-                  {/* Dates Row */}
-                  <div className="flex border-b border-zinc-300 dark:border-zinc-700">
-                    <div className="w-1/2 p-3 border-r border-zinc-300 dark:border-zinc-700">
-                      <label className="block text-xs font-bold text-zinc-900 dark:text-white uppercase mb-1">
-                        {isCar ? 'Pick-up' : isTour ? 'Date' : 'Check-in'}
-                      </label>
-                      <input 
-                        type="date" 
-                        value={startDate} 
-                        onChange={e => setStartDate(e.target.value)} 
-                        min={new Date().toISOString().split('T')[0]} 
-                        className="w-full bg-transparent text-zinc-700 dark:text-zinc-300 text-sm focus:outline-none appearance-none" 
-                      />
-                    </div>
-                    {!isTour && (
-                      <div className="w-1/2 p-3">
-                        <label className="block text-xs font-bold text-zinc-900 dark:text-white uppercase mb-1">
-                          {isCar ? 'Drop-off' : 'Check-out'}
-                        </label>
-                        <input 
-                          type="date" 
-                          value={endDate} 
-                          onChange={e => setEndDate(e.target.value)} 
-                          min={startDate || new Date().toISOString().split('T')[0]} 
-                          className="w-full bg-transparent text-zinc-700 dark:text-zinc-300 text-sm focus:outline-none appearance-none" 
-                        />
-                      </div>
-                    )}
-                  </div>
+            <div className="rounded-3xl border border-zinc-200 bg-zinc-50 p-6 text-center dark:border-zinc-800 dark:bg-zinc-900/50">
+              <h3 className="mb-2 text-lg font-bold text-black dark:text-white">
+                Have questions?
+              </h3>
 
-                  {/* Dynamic Options based on Category */}
-                  <div className="p-3">
-                    {isHotel && (
-                      <div className="space-y-3">
-                        <div>
-                          <label className="block text-xs font-bold text-zinc-900 dark:text-white uppercase mb-1">Guests</label>
-                          <select 
-                            value={bookingDetails.guests || '1'} 
-                            onChange={e => setBookingDetails({...bookingDetails, guests: e.target.value})} 
-                            className="w-full bg-transparent text-zinc-700 dark:text-zinc-300 text-sm focus:outline-none appearance-none cursor-pointer"
-                          >
-                            <option value="1">1 Person</option>
-                            <option value="2">2 People</option>
-                            <option value="3">3 People</option>
-                            <option value="4">4+ People</option>
-                          </select>
-                        </div>
-                        <div className="border-t border-zinc-300 dark:border-zinc-700 pt-3">
-                          <label className="block text-xs font-bold text-zinc-900 dark:text-white uppercase mb-1">Room Type</label>
-                          <select 
-                            value={bookingDetails.room_type || 'Standard'} 
-                            onChange={e => setBookingDetails({...bookingDetails, room_type: e.target.value})} 
-                            className="w-full bg-transparent text-zinc-700 dark:text-zinc-300 text-sm focus:outline-none appearance-none cursor-pointer"
-                          >
-                            {(listing.details?.room_types ? listing.details.room_types.split(',') : ['Standard', 'Double', 'Suite']).map((rt: string) => (
-                              <option key={rt} value={rt.trim()}>{rt.trim()}</option>
-                            ))}
-                          </select>
-                        </div>
-                      </div>
-                    )}
+              <p className="mb-6 text-sm text-zinc-500 dark:text-zinc-400">
+                Ask a question with the listing name included in your message.
+              </p>
 
-                    {isTour && (
-                      <div className="space-y-3">
-                        <div>
-                          <label className="block text-xs font-bold text-zinc-900 dark:text-white uppercase mb-1">Tickets / People</label>
-                          <input 
-                            type="number" 
-                            min="1" 
-                            value={bookingDetails.tickets || 1} 
-                            onChange={e => setBookingDetails({...bookingDetails, tickets: parseInt(e.target.value) || 1})} 
-                            className="w-full bg-transparent text-zinc-700 dark:text-zinc-300 text-sm focus:outline-none appearance-none" 
-                          />
-                        </div>
-                        <div className="border-t border-zinc-300 dark:border-zinc-700 pt-3">
-                          <label className="block text-xs font-bold text-zinc-900 dark:text-white uppercase mb-1">Duration</label>
-                          <select 
-                            value={tourDuration} 
-                            onChange={e => setTourDuration(e.target.value)} 
-                            className="w-full bg-transparent text-zinc-700 dark:text-zinc-300 text-sm focus:outline-none appearance-none cursor-pointer"
-                          >
-                            <option>Full Day</option>
-                            <option>Half Day</option>
-                            <option>Hourly</option>
-                          </select>
-                        </div>
-                        {tourDuration === 'Hourly' && (
-                          <div className="border-t border-zinc-300 dark:border-zinc-700 pt-3">
-                            <label className="block text-xs font-bold text-zinc-900 dark:text-white uppercase mb-1">Hours</label>
-                            <input 
-                              type="number" 
-                              min="1" 
-                              max="24"
-                              value={tourHours} 
-                              onChange={e => setTourHours(parseInt(e.target.value) || 1)} 
-                              className="w-full bg-transparent text-zinc-700 dark:text-zinc-300 text-sm focus:outline-none appearance-none" 
-                            />
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {isCar && (
-                      <div className="space-y-3">
-                        <div>
-                          <label className="block text-xs font-bold text-zinc-900 dark:text-white uppercase mb-1">Driver Option</label>
-                          <select 
-                            value={bookingDetails.driver || 'No'} 
-                            onChange={e => setBookingDetails({...bookingDetails, driver: e.target.value})} 
-                            className="w-full bg-transparent text-zinc-700 dark:text-zinc-300 text-sm focus:outline-none appearance-none cursor-pointer"
-                          >
-                            <option>No, I will drive</option>
-                            <option>Yes (+ $20/day)</option>
-                          </select>
-                        </div>
-                        <div className="border-t border-zinc-300 dark:border-zinc-700 pt-3">
-                          <label className="block text-xs font-bold text-zinc-900 dark:text-white uppercase mb-1">Mileage Package</label>
-                          <select 
-                            value={mileagePackage} 
-                            onChange={e => setMileagePackage(e.target.value)} 
-                            className="w-full bg-transparent text-zinc-700 dark:text-zinc-300 text-sm focus:outline-none appearance-none cursor-pointer"
-                          >
-                            <option>Limited (50 miles/day)</option>
-                            <option>Unlimited (+ $10/day)</option>
-                          </select>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {bookingError && (
-                  <div className="mb-4 p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800/50 rounded-xl text-red-700 dark:text-red-400 text-sm font-medium animate-pulse">
-                    {bookingError}
-                  </div>
-                )}
-
-                <button 
-                  onClick={handleBookNow}
-                  disabled={submitting}
-                  className="w-full py-4 bg-gradient-to-r from-[#e61e4d] to-[#d70466] hover:opacity-90 text-white font-bold rounded-xl transition-all shadow-lg shadow-pink-500/30 flex items-center justify-center gap-2 active:scale-95 text-lg disabled:opacity-50"
-                >
-                  {submitting ? "Requesting..." : "Reserve"}
-                </button>
-                <div className="text-center mt-4">
-                   <p className="text-zinc-500 text-sm">You won't be charged yet</p>
-                </div>
-
-                {/* Price Breakdown Calculation */}
-                {totalPrice > 0 && startDate && (isTour || endDate) && (
-                  <div className="mt-6 pt-6 border-t border-zinc-200 dark:border-zinc-800 space-y-4">
-                    {!isTour && (
-                      <div className="flex justify-between text-zinc-700 dark:text-zinc-300">
-                        <span className="underline">
-                          ${currentPrice} x {calculatedDays} {isCar ? 'day(s)' : 'night(s)'}
-                        </span>
-                        <span>
-                          ${(isCar && calculatedDays >= 30) 
-                            ? (currentPrice * 20 * Math.floor(calculatedDays/30) + currentPrice * (calculatedDays % 30))
-                            : (isCar && calculatedDays >= 7)
-                            ? (currentPrice * 5 * Math.floor(calculatedDays/7) + currentPrice * (calculatedDays % 7))
-                            : currentPrice * calculatedDays}
-                        </span>
-                      </div>
-                    )}
-                    {isCar && calculatedDays >= 7 && (
-                      <div className="flex justify-between text-green-600 dark:text-green-400 font-medium text-sm">
-                        <span>Bulk Discount Applied</span>
-                        <span>Auto-Calculated</span>
-                      </div>
-                    )}
-                    {isTour && (
-                      <div className="flex justify-between text-zinc-700 dark:text-zinc-300">
-                        <span className="underline">
-                          ${currentPrice} x {bookingDetails.tickets || 1} tickets
-                          {tourDuration === 'Hourly' && ` x ${tourHours} hrs`}
-                        </span>
-                        <span>
-                          ${tourDuration === 'Hourly' ? currentPrice * tourHours * (bookingDetails.tickets || 1) : currentPrice * (bookingDetails.tickets || 1)}
-                        </span>
-                      </div>
-                    )}
-                    {isCar && bookingDetails.driver === 'Yes (+ $20/day)' && (
-                      <div className="flex justify-between text-zinc-700 dark:text-zinc-300">
-                        <span className="underline">Driver Fee ($20 x {calculatedDays})</span>
-                        <span>${20 * calculatedDays}</span>
-                      </div>
-                    )}
-                    {isCar && mileagePackage === 'Unlimited (+ $10/day)' && (
-                      <div className="flex justify-between text-zinc-700 dark:text-zinc-300">
-                        <span className="underline">Unlimited Mileage ($10 x {calculatedDays})</span>
-                        <span>${10 * calculatedDays}</span>
-                      </div>
-                    )}
-
-                    {/* Final Total */}
-                    <div className="flex justify-between font-extrabold text-black dark:text-white pt-4 border-t border-zinc-200 dark:border-zinc-800 text-lg">
-                      <span>Total</span>
-                      <span>${totalPrice}</span>
-                    </div>
-                  </div>
-                )}
-
-                {/* Contact Information Form for the Request */}
-                <div className="mt-8 pt-6 border-t border-zinc-200 dark:border-zinc-800">
-                  <h3 className="text-sm font-bold text-black dark:text-white uppercase tracking-wider mb-4">Guest Information</h3>
-                  <div className="space-y-3">
-                    <input type="text" placeholder="Full Name" required value={customerName} onChange={e => setCustomerName(e.target.value)} className="w-full bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl px-4 py-3 text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-black dark:focus:ring-white transition-all" />
-                    <input type="email" placeholder="Email Address" required value={customerEmail} onChange={e => setCustomerEmail(e.target.value)} className="w-full bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl px-4 py-3 text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-black dark:focus:ring-white transition-all" />
-                    <input type="tel" placeholder="Phone (e.g. +1...)" required value={customerPhone} onChange={e => setCustomerPhone(e.target.value)} className="w-full bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl px-4 py-3 text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-black dark:focus:ring-white transition-all" />
-                  </div>
-                </div>
-
-              </div>
-
-              {/* WhatsApp Support Box */}
-              <div className="bg-zinc-50 dark:bg-zinc-900/50 border border-zinc-200 dark:border-zinc-800 rounded-3xl p-6 text-center">
-                 <h3 className="text-lg font-bold text-black dark:text-white mb-2">Have questions?</h3>
-                 <p className="text-zinc-500 dark:text-zinc-400 text-sm mb-6">
-                   Our concierge is available 24/7 to assist you.
-                 </p>
-                 <Link 
-                   href={`/dashboard/messages?title=${encodeURIComponent('Question about ' + listing.title)}`}
-                   className="w-full py-3 bg-blue-600 text-white font-bold rounded-xl transition-all flex items-center justify-center gap-2 mb-3 shadow-lg shadow-blue-500/20 hover:scale-[1.02] active:scale-95"
-                 >
-                   <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
-                   </svg>
-                   Chat with Concierge
-                 </Link>
-                 <a 
-                   href={`https://wa.me/255674020254?text=${encodeURIComponent(`Hi, I'm interested in the ${listing.title} (${listing.category}) I found on your platform. Could you provide more information?`)}`}
-                   target="_blank"
-                   rel="noreferrer"
-                   className="w-full py-3 border-2 border-green-500 text-green-600 dark:text-green-400 hover:bg-green-50 dark:hover:bg-green-900/30 font-bold rounded-xl transition-all flex items-center justify-center gap-2"
-                 >
-                   <svg className="w-5 h-5 fill-current" viewBox="0 0 24 24">
-                     <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51a12.8 12.8 0 0 0-.57-.01c-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 0 1-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 0 1-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 0 1 2.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0 0 12.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 0 0 5.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 0 0-3.48-8.413Z"/>
-                   </svg>
-                   Message Us
-                 </a>
-              </div>
-
+              <WhatsAppLink
+                message={`Hello, I have a question about ${listing.title} (${listing.category}) in ${listing.location}.`}
+                className="flex w-full items-center justify-center rounded-xl border-2 border-green-500 py-3 font-bold text-green-700 hover:bg-green-50 dark:text-green-300"
+              >
+                Message us on WhatsApp
+              </WhatsAppLink>
             </div>
           </div>
-
         </div>
       </div>
     </div>

@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/app/lib/supabase";
 import { useAuth } from "@/app/lib/AuthContext";
+import ListingImage from "@/app/components/ListingImage";
 import { 
   Star, 
   MessageSquare, 
@@ -167,11 +168,7 @@ export default function ReviewsPage() {
             <div key={review.id} className="bg-white dark:bg-slate-900 rounded-[3rem] border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm hover:shadow-xl transition-all group">
               <div className="flex flex-col md:flex-row">
                  <div className="md:w-64 h-48 md:h-auto relative overflow-hidden">
-                    <img 
-                      src={review.listing.images?.[0] || 'https://images.unsplash.com/photo-1590523277543-a94d2e4eb00b?auto=format&fit=crop&w=400&q=80'} 
-                      className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-700"
-                      alt={review.listing.title}
-                    />
+                    <ListingImage images={review.listing.images} title={review.listing.title} className="h-full w-full transition-transform duration-700 group-hover:scale-110" />
                     <div className="absolute inset-0 bg-black/20"></div>
                  </div>
                  <div className="flex-1 p-8 sm:p-10 space-y-6">

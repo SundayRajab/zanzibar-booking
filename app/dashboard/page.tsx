@@ -2,19 +2,17 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Bell } from "lucide-react";
 import { supabase } from "@/app/lib/supabase";
 import { useAuth } from "@/app/lib/AuthContext";
+import ListingImage from "@/app/components/ListingImage";
 import {
   Briefcase,
   Clock,
   CheckCircle2,
   CreditCard,
   ArrowRight,
-  TrendingUp,
   MapPin,
   Calendar,
-  ChevronRight,
   Star,
   MessageSquare
 } from "lucide-react";
@@ -26,11 +24,12 @@ type Booking = {
   total_price: number;
   start_date: string;
   end_date: string;
+  created_at: string;
   listing: {
     title: string;
-    images: string[];
-    location: string;
-  };
+    images: string[] | null;
+    location: string | null;
+  } | null;
 };
 
 export default function UserDashboardPage() {
@@ -43,6 +42,7 @@ export default function UserDashboardPage() {
   });
   const [recentBookings, setRecentBookings] = useState<Booking[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
 
   useEffect(() => {
     async function fetchDashboardData() {
@@ -52,19 +52,28 @@ export default function UserDashboardPage() {
       const { data: bookings, error } = await supabase
         .from("bookings")
         .select(`
-          id, status, payment_status, total_price, start_date, end_date,
+          id, status, payment_status, total_price, start_date, end_date, created_at,
           listing:listing_id (title, images, location)
         `)
         .eq("user_id", user.id)
         .order("created_at", { ascending: false });
 
-      if (bookings) {
-        setRecentBookings(bookings.slice(0, 3) as any);
+      if (error) {
+        console.error("Could not load dashboard bookings:", error);
+        setLoadError("Your bookings could not be loaded. Please try again later.");
+      } else {
+        const loadedBookings: Booking[] = (bookings || []).map((booking) => ({
+  ...booking,
+  listing: Array.isArray(booking.listing)
+    ? booking.listing[0] ?? null
+    : booking.listing ?? null,
+}));
+        setRecentBookings(loadedBookings.slice(0, 3));
 
-        const total = bookings.length;
-        const upcoming = bookings.filter(b => b.status === 'confirmed' && new Date(b.start_date) > new Date()).length;
-        const completed = bookings.filter(b => b.status === 'completed').length;
-        const pendingPayment = bookings.filter(b => b.payment_status === 'unpaid').length;
+        const total = loadedBookings.length;
+        const upcoming = loadedBookings.filter(b => b.status === 'confirmed' && new Date(b.start_date) > new Date()).length;
+        const completed = loadedBookings.filter(b => b.status === 'completed').length;
+        const pendingPayment = loadedBookings.filter(b => b.payment_status === 'unpaid').length;
 
         setStats({ total, upcoming, completed, pendingPayment });
       }
@@ -87,14 +96,14 @@ export default function UserDashboardPage() {
         <div className="relative z-10 grid lg:grid-cols-2 gap-8 items-center">
           <div className="space-y-6">
             <div className="inline-flex items-center gap-2 px-4 py-2 bg-white/10 backdrop-blur-md rounded-full border border-white/20 text-blue-100 text-sm font-medium">
-              <Star className="w-4 h-4 fill-yellow-400 text-yellow-400" />
-              <span>Premium Traveler Member</span>
+              <Star className="w-4 h-4 text-yellow-300" />
+              <span>Traveler account</span>
             </div>
             <h1 className="text-4xl sm:text-6xl font-black tracking-tight leading-[1.1]">
               Habari, {user?.user_metadata?.full_name?.split(' ')[0] || 'Traveler'}!
             </h1>
             <p className="text-blue-100 text-lg max-w-md leading-relaxed opacity-90">
-              Welcome back to your luxury gateway dashboard. You have {stats.upcoming} upcoming trips scheduled.
+              Review your booking requests, upcoming trips, and payment status.
             </p>
             <div className="flex flex-wrap gap-4 pt-4">
               <Link href="/" className="px-8 py-4 bg-white text-blue-700 font-bold rounded-2xl shadow-xl shadow-blue-900/20 hover:scale-105 transition-transform">
@@ -102,7 +111,7 @@ export default function UserDashboardPage() {
               </Link>
               <Link href="/dashboard/messages" className="px-8 py-4 bg-white/10 backdrop-blur-md border border-white/20 text-white font-bold rounded-2xl hover:bg-white/20 transition-all flex items-center gap-2">
                 <MessageSquare className="w-5 h-5" />
-                Message Concierge
+                Messages
               </Link>
               <Link href="/dashboard/profile" className="px-8 py-4 bg-blue-500/20 backdrop-blur-md text-white border border-white/30 font-bold rounded-2xl hover:bg-white/10 transition-colors">
                 View Profile
@@ -121,6 +130,7 @@ export default function UserDashboardPage() {
       </section>
 
       {/* Stats Grid */}
+      {loadError && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-200">{loadError}</p>}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
         {statCards.map((stat) => (
           <div key={stat.label} className="bg-white dark:bg-slate-900 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-800 shadow-sm hover:shadow-xl transition-all group overflow-hidden relative">
@@ -132,9 +142,6 @@ export default function UserDashboardPage() {
               <h3 className="text-slate-500 dark:text-slate-400 font-medium text-sm mb-1">{stat.label}</h3>
               <div className="flex items-baseline gap-2">
                 <span className="text-3xl font-black tracking-tight">{loading ? '...' : stat.value}</span>
-                <span className="text-xs font-bold text-green-500 flex items-center gap-1">
-                  <TrendingUp className="w-3 h-3" /> +20%
-                </span>
               </div>
             </div>
           </div>
@@ -161,11 +168,7 @@ export default function UserDashboardPage() {
               recentBookings.map((booking) => (
                 <div key={booking.id} className="group bg-white dark:bg-slate-900 p-4 rounded-3xl border border-slate-200 dark:border-slate-800 hover:shadow-lg transition-all flex flex-col sm:flex-row gap-6 items-center">
                   <div className="w-full sm:w-32 h-32 rounded-2xl overflow-hidden flex-shrink-0">
-                    <img
-                      src={booking.listing?.images?.[0] || `https://images.unsplash.com/photo-1590523277543-a94d2e4eb00b?auto=format&fit=crop&w=400&q=80`}
-                      className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-500"
-                      alt={booking.listing?.title}
-                    />
+                    <ListingImage images={booking.listing?.images} title={booking.listing?.title || "Booked listing"} className="h-full w-full transition-transform duration-500 group-hover:scale-110" />
                   </div>
                   <div className="flex-1 space-y-2 text-center sm:text-left">
                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
@@ -214,43 +217,24 @@ export default function UserDashboardPage() {
         {/* Sidebar activity & Info */}
         <section className="space-y-8">
           <div className="bg-white dark:bg-slate-900 p-8 rounded-[2.5rem] border border-slate-200 dark:border-slate-800 shadow-sm">
-            <h3 className="text-xl font-black mb-6 flex items-center gap-2">
-              <Bell className="w-5 h-5 text-blue-600" /> Recent Activity
-            </h3>
+            <h3 className="text-xl font-black mb-6">Recent Bookings</h3>
             <div className="space-y-6">
-              {[
-                { title: "Booking Confirmed", desc: "Zanzibar Rock Resort", time: "2h ago", type: "success" },
-                { title: "Payment Received", desc: "Invoice #INV-2024-001", time: "5h ago", type: "info" },
-                { title: "Welcome Gift", desc: "50 loyalty points added", time: "1d ago", type: "warning" },
-              ].map((item, i) => (
-                <div key={i} className="flex gap-4 relative">
-                  {i !== 2 && <div className="absolute left-2.5 top-8 bottom-0 w-0.5 bg-slate-100 dark:bg-slate-800"></div>}
-                  <div className={`w-5 h-5 rounded-full mt-1 flex-shrink-0 ${item.type === 'success' ? 'bg-green-500' : item.type === 'info' ? 'bg-blue-500' : 'bg-yellow-500'
-                    } ring-4 ring-white dark:ring-slate-900`}></div>
-                  <div className="flex-1 pb-2">
-                    <p className="font-bold text-sm leading-none mb-1">{item.title}</p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mb-1">{item.desc}</p>
-                    <span className="text-[10px] font-medium text-slate-400">{item.time}</span>
+              {recentBookings.length === 0 ? (
+                <p className="text-sm text-slate-500 dark:text-slate-400">Your booking activity will appear here.</p>
+              ) : recentBookings.map((booking) => (
+                <div key={booking.id} className="flex gap-4">
+                  <div className="mt-1 h-3 w-3 shrink-0 rounded-full bg-blue-600 ring-4 ring-blue-100 dark:ring-blue-950" />
+                  <div className="flex-1">
+                    <p className="font-bold text-sm leading-none mb-1 capitalize">{booking.status.replaceAll("_", " ")}</p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mb-1">{booking.listing?.title || "Listing unavailable"}</p>
+                    <span className="text-[10px] font-medium text-slate-400">{new Date(booking.created_at).toLocaleDateString()}</span>
                   </div>
                 </div>
               ))}
             </div>
-            <button className="w-full mt-6 py-3 text-slate-500 hover:text-blue-600 font-bold text-sm transition-colors border-t border-slate-100 dark:border-slate-800 pt-6">
-              View All Activity
-            </button>
-          </div>
-
-          <div className="bg-indigo-900 p-8 rounded-[2.5rem] text-white overflow-hidden relative">
-            <div className="relative z-10">
-              <h3 className="text-xl font-black mb-2">Invite Friends</h3>
-              <p className="text-indigo-200 text-sm mb-6 leading-relaxed">
-                Refer a friend and get $50 credit for your next luxury stay.
-              </p>
-              <button className="w-full py-3 bg-white text-indigo-900 font-black rounded-2xl hover:bg-indigo-50 transition-colors flex items-center justify-center gap-2">
-                Share Link <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="absolute -bottom-4 -right-4 w-32 h-32 bg-white/10 rounded-full blur-2xl"></div>
+            <Link href="/dashboard/bookings" className="mt-6 block border-t border-slate-100 pt-6 text-center text-sm font-bold text-slate-500 transition-colors hover:text-blue-600 dark:border-slate-800">
+              View all bookings
+            </Link>
           </div>
         </section>
       </div>

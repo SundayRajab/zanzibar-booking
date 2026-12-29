@@ -4,6 +4,7 @@ import { useAuth } from "../../lib/AuthContext";
 import { useEffect, useState } from "react";
 import { supabase } from "../../lib/supabase";
 import Link from "next/link";
+import ListingImage from "../../components/ListingImage";
 
 type Listing = {
   id: string;
@@ -245,11 +246,7 @@ export default function ProviderDashboard() {
                   className="group bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl overflow-hidden hover:shadow-xl transition-all"
                 >
                   <div className="h-40 bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
-                    <img
-                      src={listing.images?.[0] || `https://images.unsplash.com/photo-1590523277543-a94d2e4eb00b?w=600&q=80`}
-                      alt={listing.title}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                    />
+                    <ListingImage images={listing.images} title={listing.title} className="h-full w-full transition-transform duration-500 group-hover:scale-105" />
                   </div>
                   <div className="p-5">
                     <div className="flex justify-between items-start mb-2">

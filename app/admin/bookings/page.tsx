@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { supabase } from "@/app/lib/supabase"
 import { useAuth } from "@/app/lib/AuthContext"
 
@@ -19,202 +19,415 @@ type Booking = {
   status: string
   payment_status: string
   total_price: number
+  currency?: string | null
   customer_name?: string
   customer_email?: string
   customer_phone?: string
-  booking_details?: Record<string, any>
+  booking_details?: Record<string, unknown>
   created_at: string
-  listings?: Listing
+  listings?: Listing | null
+}
+
+const STATUSES = [
+  "all",
+  "pending",
+  "pending_payment",
+  "approved",
+  "confirmed",
+  "completed",
+  "cancelled",
+  "rejected",
+]
+
+function formatAmount(amount: number, currency?: string | null) {
+  if (!currency) {
+    return `${Number(amount || 0).toLocaleString("en-US")} — Currency not recorded`
+  }
+
+  try {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency,
+      maximumFractionDigits: 2,
+    }).format(amount || 0)
+  } catch {
+    return `${currency} ${Number(amount || 0).toLocaleString("en-US")}`
+  }
+}
+
+function statusClass(status: string) {
+  switch (status) {
+    case "confirmed":
+      return "bg-emerald-50 text-emerald-700 border-emerald-200"
+    case "approved":
+      return "bg-blue-50 text-blue-700 border-blue-200"
+    case "completed":
+      return "bg-teal-50 text-teal-700 border-teal-200"
+    case "rejected":
+    case "cancelled":
+      return "bg-red-50 text-red-700 border-red-200"
+    default:
+      return "bg-amber-50 text-amber-700 border-amber-200"
+  }
+}
+
+function paymentClass(status: string) {
+  if (status === "paid") {
+    return "bg-emerald-50 text-emerald-700 border-emerald-200"
+  }
+
+  if (status === "refunded") {
+    return "bg-zinc-100 text-zinc-600 border-zinc-200"
+  }
+
+  return "bg-orange-50 text-orange-700 border-orange-200"
 }
 
 export default function AdminBookingsPage() {
   const { user, loading: authLoading } = useAuth()
+
   const [bookings, setBookings] = useState<Booking[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState("")
   const [statusFilter, setStatusFilter] = useState("all")
+  const [updatingId, setUpdatingId] = useState<string | null>(null)
+
+  const fetchBookings = useCallback(async () => {
+    const { data: sessionData, error: sessionError } =
+      await supabase.auth.getSession()
+
+    if (sessionError || !sessionData.session?.access_token) {
+      throw new Error("Your session has expired. Please sign in again.")
+    }
+
+    const response = await fetch("/api/admin/bookings?page=1&limit=100", {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${sessionData.session.access_token}`,
+      },
+      cache: "no-store",
+    })
+
+    const result = await response.json()
+
+    if (!response.ok) {
+      throw new Error(result.error || "Failed to load bookings.")
+    }
+
+    setBookings(Array.isArray(result.bookings) ? result.bookings : [])
+  }, [])
 
   useEffect(() => {
-    if (!authLoading && user) {
-      fetchBookings()
-    }
-  }, [authLoading, user])
+    if (authLoading) return
 
-  const fetchBookings = async () => {
-    setLoading(true)
-    const { data, error } = await supabase
-      .from("bookings")
-      .select("*, listings(id, title, category)")
-      .order("created_at", { ascending: false })
-    
-    if (!error && data) {
-      setBookings(data)
-    }
-    setLoading(false)
-  }
-
-  const updateStatus = async (id: string, field: 'status' | 'payment_status', value: string) => {
-    if (!confirm(`Are you sure you want to change ${field} to ${value}?`)) return
-
-    const { error } = await supabase.from("bookings").update({ [field]: value }).eq("id", id)
-    if (error) {
-      alert("Error updating booking: " + error.message)
-    } else {
-      // If approved, maybe trigger the email like the old flow, but we'll leave that to the separate button or just update DB here
-      fetchBookings()
-    }
-  }
-
-  const handleApproveAndEmail = async (booking: Booking) => {
-    // 1. Update DB to approved
-    const { error } = await supabase.from("bookings").update({ status: 'approved' }).eq("id", booking.id)
-    if (error) {
-      alert("Error approving: " + error.message)
+    if (!user) {
+      setLoading(false)
+      setBookings([])
       return
     }
 
-    // 2. Trigger Automated Payment Link Email
-    try {
-      const res = await fetch('/api/send-payment-link', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          bookingId: booking.id,
-          customerEmail: booking.customer_email || 'test@example.com',
-          customerName: booking.customer_name || 'Guest',
-          title: booking.listings?.title || 'Booking Details',
-          price: booking.total_price
-        })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Server error');
-      
-      if (data.simulated) {
-        alert(`Booking approved! Simulated payment link (copy and paste this): \n\n${data.link}`)
-      } else {
-        alert(`Booking approved! Payment link emailed successfully.`)
+    let active = true
+
+    const load = async () => {
+      setLoading(true)
+      setError("")
+
+      try {
+        await fetchBookings()
+      } catch (err) {
+        if (active) {
+          setError(
+            err instanceof Error ? err.message : "Failed to load bookings."
+          )
+        }
+      } finally {
+        if (active) setLoading(false)
       }
-    } catch (err: any) {
-      alert("Approved, but failed to send email: " + err.message)
     }
 
-    fetchBookings()
+    void load()
+
+    return () => {
+      active = false
+    }
+  }, [authLoading, user?.id, fetchBookings])
+
+  const updateStatus = async (id: string, value: string) => {
+    const booking = bookings.find((item) => item.id === id)
+    if (!booking || booking.status === value) return
+
+    const confirmed = window.confirm(
+      `Change booking status from "${booking.status}" to "${value}"?`
+    )
+
+    if (!confirmed) return
+
+    setUpdatingId(id)
+    setError("")
+
+    try {
+      const { data: sessionData, error: sessionError } =
+        await supabase.auth.getSession()
+
+      if (sessionError || !sessionData.session?.access_token) {
+        throw new Error("Your session has expired. Please sign in again.")
+      }
+
+      const response = await fetch("/api/admin/bookings", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sessionData.session.access_token}`,
+        },
+        body: JSON.stringify({ id, status: value }),
+      })
+
+      const result = await response.json()
+
+      if (!response.ok) {
+        throw new Error(result.error || "Could not update booking.")
+      }
+
+      await fetchBookings()
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not update booking."
+      )
+    } finally {
+      setUpdatingId(null)
+    }
   }
 
-  const filteredBookings = bookings.filter(b => statusFilter === "all" || b.status === statusFilter)
+  const filteredBookings = bookings.filter(
+    (booking) =>
+      statusFilter === "all" || booking.status === statusFilter
+  )
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-3xl font-black text-black dark:text-white tracking-tight">Booking Management</h1>
-          <p className="text-zinc-500 dark:text-zinc-400 mt-1">Review, approve, and manage customer bookings.</p>
+          <p className="text-xs font-bold uppercase tracking-[0.2em] text-[#a88b5b]">
+            Oceanora Administration
+          </p>
+          <h1 className="mt-1 text-3xl font-bold tracking-tight text-[#173247]">
+            Booking Management
+          </h1>
+          <p className="mt-1 text-sm text-zinc-500">
+            Review bookings and manage their operational status.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setLoading(true)
+            setError("")
+            void fetchBookings()
+              .catch((err) =>
+                setError(
+                  err instanceof Error ? err.message : "Refresh failed."
+                )
+              )
+              .finally(() => setLoading(false))
+          }}
+          disabled={loading}
+          className="rounded-xl border border-[#d9d0bf] bg-white px-4 py-2.5 text-sm font-semibold text-[#173247] transition hover:bg-[#f8f5ef] disabled:opacity-50"
+        >
+          {loading ? "Loading..." : "Refresh bookings"}
+        </button>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="rounded-2xl border border-[#e8e1d5] bg-white p-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+            Total loaded
+          </p>
+          <p className="mt-2 text-2xl font-bold text-[#173247]">
+            {bookings.length}
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-[#e8e1d5] bg-white p-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+            Pending
+          </p>
+          <p className="mt-2 text-2xl font-bold text-amber-700">
+            {bookings.filter((b) =>
+              ["pending", "pending_payment"].includes(b.status)
+            ).length}
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-[#e8e1d5] bg-white p-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+            Confirmed
+          </p>
+          <p className="mt-2 text-2xl font-bold text-emerald-700">
+            {bookings.filter((b) => b.status === "confirmed").length}
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-[#e8e1d5] bg-white p-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+            Paid
+          </p>
+          <p className="mt-2 text-2xl font-bold text-[#173247]">
+            {bookings.filter((b) => b.payment_status === "paid").length}
+          </p>
         </div>
       </div>
 
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+        >
+          {error}
+        </div>
+      )}
+
       <div className="flex gap-2 overflow-x-auto pb-2">
-        {['all', 'pending', 'approved', 'confirmed', 'completed', 'cancelled', 'rejected'].map((status) => (
+        {STATUSES.map((status) => (
           <button
             key={status}
+            type="button"
             onClick={() => setStatusFilter(status)}
-            className={`px-4 py-2 rounded-full text-sm font-bold capitalize whitespace-nowrap transition-colors ${
-              statusFilter === status 
-                ? 'bg-black text-white dark:bg-white dark:text-black' 
-                : 'bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50 dark:bg-zinc-900 dark:text-zinc-400 dark:border-zinc-800 dark:hover:bg-zinc-800'
+            className={`whitespace-nowrap rounded-full border px-4 py-2 text-sm font-semibold capitalize transition ${
+              statusFilter === status
+                ? "border-[#173247] bg-[#173247] text-white"
+                : "border-[#e8e1d5] bg-white text-zinc-600 hover:bg-[#f8f5ef]"
             }`}
           >
-            {status}
+            {status.replaceAll("_", " ")}
           </button>
         ))}
       </div>
 
-      <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 shadow-sm overflow-hidden">
+      <div className="overflow-hidden rounded-2xl border border-[#e8e1d5] bg-white shadow-sm">
         {loading ? (
           <div className="flex justify-center py-20">
-            <div className="w-8 h-8 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin"></div>
+            <div className="h-8 w-8 animate-spin rounded-full border-4 border-[#e8e1d5] border-t-[#173247]" />
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
+            <table className="w-full border-collapse text-left">
               <thead>
-                <tr className="bg-zinc-50 dark:bg-zinc-950 border-b border-zinc-200 dark:border-zinc-800">
-                  <th className="p-4 text-xs font-semibold text-zinc-500 uppercase tracking-wider">Customer / Date</th>
-                  <th className="p-4 text-xs font-semibold text-zinc-500 uppercase tracking-wider">Listing</th>
-                  <th className="p-4 text-xs font-semibold text-zinc-500 uppercase tracking-wider">Status</th>
-                  <th className="p-4 text-xs font-semibold text-zinc-500 uppercase tracking-wider">Payment</th>
-                  <th className="p-4 text-xs font-semibold text-zinc-500 uppercase tracking-wider">Amount</th>
-                  <th className="p-4 text-xs font-semibold text-zinc-500 uppercase tracking-wider text-right">Actions</th>
+                <tr className="border-b border-[#e8e1d5] bg-[#f8f7f3]">
+                  {[
+                    "Customer / Dates",
+                    "Listing",
+                    "Booking status",
+                    "Payment",
+                    "Amount",
+                    "Actions",
+                  ].map((heading) => (
+                    <th
+                      key={heading}
+                      className="whitespace-nowrap px-4 py-4 text-xs font-bold uppercase tracking-wider text-[#526575]"
+                    >
+                      {heading}
+                    </th>
+                  ))}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
-                {filteredBookings.map(booking => (
-                  <tr key={booking.id} className="hover:bg-zinc-50/50 dark:hover:bg-zinc-800/50 transition-colors">
-                    <td className="p-4">
-                      <div className="font-bold text-sm text-black dark:text-white">{booking.customer_name || "Guest"}</div>
-                      <div className="text-xs text-zinc-500 dark:text-zinc-400 mb-1">{booking.customer_email}</div>
-                      <div className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider">
-                        {new Date(booking.start_date).toLocaleDateString()} - {new Date(booking.end_date).toLocaleDateString()}
-                      </div>
+
+              <tbody className="divide-y divide-[#eee9e0]">
+                {filteredBookings.map((booking) => (
+                  <tr
+                    key={booking.id}
+                    className="transition hover:bg-[#fbfaf7]"
+                  >
+                    <td className="min-w-[190px] px-4 py-4">
+                      <p className="text-sm font-bold text-[#173247]">
+                        {booking.customer_name || "Guest"}
+                      </p>
+                      <p className="mt-1 text-xs text-zinc-500">
+                        {booking.customer_email || "No email"}
+                      </p>
+                      <p className="mt-2 text-xs text-zinc-400">
+                        {booking.start_date
+                          ? new Date(booking.start_date).toLocaleDateString()
+                          : "—"}
+                        {" – "}
+                        {booking.end_date
+                          ? new Date(booking.end_date).toLocaleDateString()
+                          : "—"}
+                      </p>
                     </td>
-                    <td className="p-4">
-                      <div className="font-bold text-sm text-black dark:text-white line-clamp-1">{booking.listings?.title || "Unknown"}</div>
-                      <div className="text-xs font-semibold text-blue-600 dark:text-cyan-400 uppercase tracking-wider">{booking.listings?.category}</div>
+
+                    <td className="min-w-[170px] px-4 py-4">
+                      <p className="text-sm font-bold text-[#173247]">
+                        {booking.listings?.title || "Unknown listing"}
+                      </p>
+                      <p className="mt-1 text-xs font-semibold uppercase tracking-wide text-[#a88b5b]">
+                        {booking.listings?.category || "Uncategorised"}
+                      </p>
                     </td>
-                    <td className="p-4">
-                      <select 
+
+                    <td className="px-4 py-4">
+                      <select
                         value={booking.status}
-                        onChange={(e) => updateStatus(booking.id, 'status', e.target.value)}
-                        className={`text-xs font-bold px-2.5 py-1.5 rounded-lg border appearance-none outline-none cursor-pointer
-                          ${booking.status === 'confirmed' ? 'bg-green-50 text-green-700 border-green-200 dark:bg-green-900/40 dark:text-green-400 dark:border-green-800' :
-                            booking.status === 'approved' ? 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-900/40 dark:text-blue-400 dark:border-blue-800' :
-                            booking.status === 'rejected' || booking.status === 'cancelled' ? 'bg-red-50 text-red-700 border-red-200 dark:bg-red-900/40 dark:text-red-400 dark:border-red-800' :
-                            'bg-yellow-50 text-yellow-700 border-yellow-200 dark:bg-yellow-900/40 dark:text-yellow-400 dark:border-yellow-800'
-                          }`}
+                        disabled={updatingId === booking.id}
+                        onChange={(event) =>
+                          void updateStatus(booking.id, event.target.value)
+                        }
+                        className={`rounded-lg border px-2.5 py-2 text-xs font-bold capitalize outline-none disabled:cursor-wait disabled:opacity-50 ${statusClass(
+                          booking.status
+                        )}`}
                       >
-                        <option value="pending">Pending</option>
-                        <option value="approved">Approved</option>
-                        <option value="confirmed">Confirmed</option>
-                        <option value="completed">Completed</option>
-                        <option value="rejected">Rejected</option>
-                        <option value="cancelled">Cancelled</option>
+                        {STATUSES.filter((s) => s !== "all").map((status) => (
+                          <option key={status} value={status}>
+                            {status.replaceAll("_", " ")}
+                          </option>
+                        ))}
                       </select>
                     </td>
-                    <td className="p-4">
-                       <select 
-                        value={booking.payment_status}
-                        onChange={(e) => updateStatus(booking.id, 'payment_status', e.target.value)}
-                        className={`text-xs font-bold px-2.5 py-1.5 rounded-lg border appearance-none outline-none cursor-pointer
-                          ${booking.payment_status === 'paid' ? 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-900/40 dark:text-indigo-400 dark:border-indigo-800' :
-                            booking.payment_status === 'refunded' ? 'bg-zinc-100 text-zinc-700 border-zinc-200 dark:bg-zinc-800 dark:text-zinc-400 dark:border-zinc-700' :
-                            'bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-900/40 dark:text-orange-400 dark:border-orange-800'
-                          }`}
+
+                    <td className="px-4 py-4">
+                      <span
+                        className={`inline-flex rounded-full border px-3 py-1.5 text-xs font-bold capitalize ${paymentClass(
+                          booking.payment_status
+                        )}`}
                       >
-                        <option value="unpaid">Unpaid</option>
-                        <option value="pending">Pending</option>
-                        <option value="paid">Paid</option>
-                        <option value="refunded">Refunded</option>
-                      </select>
+                        {(booking.payment_status || "unknown").replaceAll(
+                          "_",
+                          " "
+                        )}
+                      </span>
+                      <p className="mt-1 text-[10px] text-zinc-400">
+                        Provider-managed
+                      </p>
                     </td>
-                    <td className="p-4">
-                      <div className="font-black text-black dark:text-white">${booking.total_price}</div>
+
+                    <td className="whitespace-nowrap px-4 py-4">
+                      <p className="text-sm font-bold text-[#173247]">
+                        {formatAmount(booking.total_price, booking.currency)}
+                      </p>
                     </td>
-                    <td className="p-4 text-right">
-                      {booking.status === 'pending' && (
-                        <button 
-                          onClick={() => handleApproveAndEmail(booking)}
-                          className="px-3 py-1.5 bg-blue-600 text-white hover:bg-blue-700 rounded-lg text-xs font-bold transition-colors shadow-sm whitespace-nowrap"
-                        >
-                          Approve & Email
-                        </button>
+
+                    <td className="px-4 py-4 text-right">
+                      {updatingId === booking.id ? (
+                        <span className="text-xs text-zinc-500">
+                          Updating...
+                        </span>
+                      ) : (
+                        <span className="text-xs text-zinc-400">
+                          Status controls
+                        </span>
                       )}
-                      <div className="flex justify-end mt-2 gap-2">
-                        <button onClick={() => updateStatus(booking.id, 'status', 'cancelled')} className="text-xs text-red-600 hover:text-red-800 dark:text-red-400 font-semibold">Cancel</button>
-                      </div>
                     </td>
                   </tr>
                 ))}
+
                 {filteredBookings.length === 0 && (
                   <tr>
-                    <td colSpan={6} className="p-8 text-center text-zinc-500">No bookings match the current filter.</td>
+                    <td
+                      colSpan={6}
+                      className="px-6 py-16 text-center text-sm text-zinc-500"
+                    >
+                      No bookings match this filter.
+                    </td>
                   </tr>
                 )}
               </tbody>
@@ -222,6 +435,12 @@ export default function AdminBookingsPage() {
           </div>
         )}
       </div>
+
+      <p className="text-xs leading-relaxed text-zinc-500">
+        Payment status is read-only here. Successful payments and refunds must
+        be recorded through the verified payment-provider workflow.
+        This page currently loads up to 100 latest bookings.
+      </p>
     </div>
   )
 }

@@ -61,10 +61,14 @@ export default function TermsOfService() {
           <div className="mt-16 p-8 bg-zinc-50 dark:bg-zinc-900 rounded-3xl border border-zinc-200 dark:border-zinc-800">
             <h3 className="text-xl font-bold text-zinc-900 dark:text-white mb-4">Legal Inquiries</h3>
             <p className="text-zinc-600 dark:text-zinc-400 mb-0">
-              For any legal questions or clarification regarding these terms, please contact us at{" "}
-              <a href="mailto:rajeevraheem@gmail.com" className="text-blue-600 dark:text-cyan-400 font-medium hover:underline">
-                rajeevraheem@gmail.com
-              </a>
+              For legal questions, contact{" "}
+              {process.env.NEXT_PUBLIC_SUPPORT_EMAIL ? (
+                <a href={`mailto:${process.env.NEXT_PUBLIC_SUPPORT_EMAIL}`} className="text-blue-600 dark:text-cyan-400 font-medium hover:underline">
+                  {process.env.NEXT_PUBLIC_SUPPORT_EMAIL}
+                </a>
+              ) : (
+                <span>the support address configured by the business</span>
+              )}
             </p>
           </div>
         </div>

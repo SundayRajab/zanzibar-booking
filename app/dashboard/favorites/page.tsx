@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { supabase } from "@/app/lib/supabase";
 import { useAuth } from "@/app/lib/AuthContext";
+import ListingImage from "@/app/components/ListingImage";
 import { 
   Heart, 
   MapPin, 
@@ -89,11 +90,7 @@ export default function FavoritesPage() {
             <div key={fav.id} className="group bg-white dark:bg-slate-900 rounded-[2.5rem] border border-slate-200 dark:border-slate-800 overflow-hidden hover:shadow-2xl transition-all duration-500 relative">
               {/* Image Section */}
               <div className="aspect-[4/5] overflow-hidden relative">
-                <img 
-                  src={fav.listing.images?.[0] || 'https://images.unsplash.com/photo-1590523277543-a94d2e4eb00b?auto=format&fit=crop&w=800&q=80'} 
-                  alt={fav.listing.title}
-                  className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-700"
-                />
+                <ListingImage images={fav.listing.images} title={fav.listing.title} className="h-full w-full transition-transform duration-700 group-hover:scale-110" />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent"></div>
                 
                 {/* Actions Overlay */}

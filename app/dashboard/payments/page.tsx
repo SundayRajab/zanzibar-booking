@@ -132,7 +132,7 @@ export default function PaymentsPage() {
         <div className="bg-blue-600 rounded-[2.5rem] p-8 text-white flex flex-col justify-between">
            <ShieldCheck className="w-10 h-10 mb-4 opacity-50" />
            <p className="text-sm font-bold leading-relaxed">
-             All transactions are processed through encrypted channels. We support Selcom, DPO, and Flutterwave for maximum reliability.
+             All transactions are processed through encrypted channels. Online payments are securely handled and verified through Pesapal.
            </p>
            <button className="mt-4 text-xs font-black uppercase tracking-widest bg-white/20 hover:bg-white/30 py-2 rounded-lg transition-colors">Security Policy</button>
         </div>
