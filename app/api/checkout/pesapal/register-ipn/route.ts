@@ -6,7 +6,9 @@ export const dynamic = "force-dynamic";
 
 export async function POST(request: NextRequest) {
   const setupSecret = process.env.PESAPAL_IPN_SETUP_SECRET;
-  const suppliedSecret = request.headers.get("x-oceanora-ipn-setup-secret");
+  const suppliedSecret = request.headers.get(
+    "x-oceanora-ipn-setup-secret"
+  );
 
   if (!setupSecret || !suppliedSecret || suppliedSecret !== setupSecret) {
     return NextResponse.json(
@@ -51,11 +53,23 @@ export async function POST(request: NextRequest) {
       { headers: { "Cache-Control": "no-store" } }
     );
   } catch (error) {
-    console.error("Pesapal IPN registration failed:", error);
+    const diagnostic =
+      error instanceof Error
+        ? error.message
+        : "Unknown registration error.";
+
+    console.error("Pesapal IPN registration diagnostic:", diagnostic);
 
     return NextResponse.json(
-      { error: "Pesapal IPN registration failed. Check server configuration." },
-      { status: 502 }
+      {
+        success: false,
+        error: "Pesapal IPN registration failed.",
+        diagnostic,
+      },
+      {
+        status: 502,
+        headers: { "Cache-Control": "no-store" },
+      }
     );
   }
 }
