@@ -26,6 +26,7 @@ type Listing = {
   category: string
   location: string | null
   price: number
+  currency: string
   images: string[] | null
 }
 
@@ -44,6 +45,18 @@ type Category = {
 type CategorySection = Category & {
   listings: Listing[]
   error: boolean
+}
+function formatListingPrice(price: number, currency: string) {
+  const amount = new Intl.NumberFormat("en-US", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  }).format(price)
+
+  if (currency === "USD") {
+    return `$${amount}`
+  }
+
+  return `${currency} ${amount}`
 }
 
 const categories: Category[] = [
@@ -162,7 +175,7 @@ export default function Home() {
           categories.map(async (category) => {
             const { data, error } = await supabase
               .from("listings")
-              .select("id, title, category, location, price, images")
+              .select("id, title, category, location, price, currency, images")
               .ilike("category", category.query)
               .order("created_at", { ascending: false })
               .limit(3)
@@ -239,7 +252,7 @@ export default function Home() {
           const buildQuery = () =>
             supabase
               .from("listings")
-              .select("id, title, category, location, price, images")
+              .select("id, title, category, location, price, currency, images")
               .ilike("category", category.query)
               .order("created_at", { ascending: false })
               .limit(50)
@@ -684,7 +697,7 @@ export default function Home() {
                         )}
 
                         <p className="mt-4 border-t border-slate-100 pt-4 text-xl font-semibold text-slate-900">
-                          ${listing.price}
+                          {formatListingPrice(listing.price, listing.currency || "USD")}
                           <span className="ml-1 text-xs font-normal text-slate-500">
                             / {section.unit}
                           </span>
